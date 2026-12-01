@@ -30,6 +30,7 @@ import { generateAccessToken, ACCESS_TOKEN_TTL_SECONDS, getOAuthBaseUrl } from '
 import { safeFetchJson } from './ssrf.js';
 import { rateLimitAllow } from './ratelimit.js';
 import { toApiKey, toAuthHeader } from './credential.js';
+import { emaEnabled, handleJwtBearerGrant, JWT_BEARER_GRANT } from './ema.js';
 
 // Client-ID-Metadata-Document support (client_id is an https URL). Kept enabled
 // by default for compatibility with clients that use it, but the fetch is now
@@ -744,10 +745,17 @@ async function handleToken(req: Request, res: Response) {
     return;
   }
 
+  // Claude auto-connect (Enterprise Managed Auth), see ema.ts. Off, this grant
+  // is as unsupported as any other unknown one.
+  if (grantType === JWT_BEARER_GRANT && emaEnabled()) {
+    await handleJwtBearerGrant(req, res, clientId);
+    return;
+  }
+
   if (grantType !== 'authorization_code') {
     res.status(400).json({
       error: 'unsupported_grant_type',
-      error_description: 'Supported grant types: authorization_code, refresh_token',
+      error_description: `Supported grant types: authorization_code, refresh_token${emaEnabled() ? `, ${JWT_BEARER_GRANT}` : ''}`,
     });
     return;
   }

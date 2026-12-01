@@ -81,6 +81,15 @@ export async function safeFetchJson(
   rawUrl: string,
   opts: { timeoutMs?: number; maxBytes?: number } = {},
 ): Promise<any> {
+  return (await safeFetchJsonWithHeaders(rawUrl, opts)).body;
+}
+
+// The same guarded fetch, plus the response headers, for callers that cache by
+// what the server allows (an identity-assertion issuer's key set, see ema.ts).
+export async function safeFetchJsonWithHeaders(
+  rawUrl: string,
+  opts: { timeoutMs?: number; maxBytes?: number } = {},
+): Promise<{ body: any; headers: Headers }> {
   const timeoutMs = opts.timeoutMs ?? 5000;
   const maxBytes = opts.maxBytes ?? 256 * 1024;
   const { url, pinnedAddress, family } = await assertPublicHttpsUrl(rawUrl);
@@ -122,7 +131,7 @@ export async function safeFetchJson(
     if (!reader) {
       const text = await res.text();
       if (Buffer.byteLength(text) > maxBytes) throw new Error('metadata document too large');
-      return JSON.parse(text);
+      return { body: JSON.parse(text), headers: res.headers };
     }
     const chunks: Uint8Array[] = [];
     let total = 0;
@@ -140,7 +149,7 @@ export async function safeFetchJson(
         chunks.push(value);
       }
     }
-    return JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    return { body: JSON.parse(Buffer.concat(chunks).toString('utf8')), headers: res.headers };
   } finally {
     clearTimeout(timer);
     dispatcher.close().catch(() => {});
