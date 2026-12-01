@@ -270,6 +270,11 @@ test('refused with invalid_target: a resource that is not this server', async ()
     await refused(exchange(await assertion(), { resource }), 'invalid_target');
   }
   await refused(exchange(await assertion({ resource: 'https://other.example/mcp' })), 'invalid_target');
+  await refused(exchange(await assertion({ resource: ['https://other.example/mcp'] })), 'invalid_target');
+  await refused(exchange(await assertion({ resource: [RESOURCE, 'https://other.example/mcp'] })), 'invalid_target');
+  await refused(exchange(await assertion({ resource: 42 })), 'invalid_target');
+  await refused(exchange(await assertion({ resource: [42] })), 'invalid_target');
+  await exchange(await assertion({ resource: [RESOURCE] }));
   await refused(exchange(await assertion(), { resource: [RESOURCE, RESOURCE] }), 'invalid_request');
 });
 

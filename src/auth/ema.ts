@@ -517,12 +517,18 @@ export async function exchangeAssertion(
 
   // 10 resource: the request parameter, and the ID-JAG's own `resource` claim
   // when it carries one (the MCP extension's profile), must name this server.
+  // The claim may be a string or a list (RFC 8707 allows several); every value
+  // must be ours, and anything else in it is refused rather than skipped.
   const published = publishedResources();
-  for (const r of [resource, typeof payload.resource === 'string' ? payload.resource : undefined]) {
-    if (r === undefined) continue;
-    const n = normalizeResource(r);
+  const claimed = payload.resource;
+  if (claimed !== undefined && typeof claimed !== 'string' && !Array.isArray(claimed)) {
+    throw new EmaGrantError('invalid_target', "The assertion's resource claim is not a URL.");
+  }
+  const claimedList: unknown[] = claimed === undefined ? [] : Array.isArray(claimed) ? claimed : [claimed];
+  for (const r of [...(resource === undefined ? [] : [resource]), ...claimedList]) {
+    const n = typeof r === 'string' ? normalizeResource(r) : null;
     if (!n || !published.includes(n)) {
-      throw new EmaGrantError('invalid_target', `${r.slice(0, 200)} is not a resource of this server.`);
+      throw new EmaGrantError('invalid_target', `${String(r).slice(0, 200)} is not a resource of this server.`);
     }
   }
 
