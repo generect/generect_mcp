@@ -467,7 +467,7 @@ test('isClaudeIssuer accepts exactly the documented form', () => {
 
 // --- the Generect API client ------------------------------------------------------
 
-test('GenerectEmaDirectory: service key header, paths, bodies, and error mapping', async () => {
+test('GenerectEmaDirectory: service key header, paths, bodies, and error mapping', { timeout: 10_000 }, async () => {
   const calls: Array<{ url: string; init: any }> = [];
   let reply: { status: number; body: any } = { status: 200, body: {} };
   const f = (async (url: string, init: any) => {
@@ -515,6 +515,23 @@ test('GenerectEmaDirectory: service key header, paths, bodies, and error mapping
       return true;
     });
   }
+  const stalls = (async (_url: string, init: any) =>
+    new Response(
+      new ReadableStream({
+        start(c) {
+          init.signal.addEventListener('abort', () => c.error(new Error('aborted')));
+        },
+      }),
+      { status: 200 },
+    )) as unknown as typeof fetch;
+  const slow = new ema.GenerectEmaDirectory(
+    stalls,
+    () => 'https://api.example.test',
+    () => 'svc-key',
+    50,
+  );
+  await assert.rejects(slow.resolveWorkspace({ iss: ISS }), (e: any) => e.error === 'temporarily_unavailable');
+
   const noKey = new ema.GenerectEmaDirectory(
     f,
     () => 'https://api.example.test',

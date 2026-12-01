@@ -314,14 +314,18 @@ export class GenerectEmaDirectory implements EmaDirectory {
     private readonly fetcher: Fetch = fetch,
     private readonly base: () => string = GENERECT_API_BASE,
     private readonly key: () => string = () => process.env.MCP_EMA_SERVICE_KEY || '',
+    private readonly timeoutMs: number = BACKEND_TIMEOUT_MS,
   ) {}
 
   private async post(path: string, body: unknown): Promise<any> {
     const key = this.key();
     if (!key) throw new EmaGrantError('server_error', 'Auto-connect is not configured on this server.', 500);
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), BACKEND_TIMEOUT_MS);
+    const timer = setTimeout(() => controller.abort(), this.timeoutMs);
     let res: globalThis.Response;
+    let data: any;
+    // The timer covers the body as well: a reply that sends its headers and
+    // then stalls must not hold the token request open.
     try {
       res = await this.fetcher(`${this.base()}${path}`, {
         method: 'POST',
@@ -330,12 +334,15 @@ export class GenerectEmaDirectory implements EmaDirectory {
         signal: controller.signal,
         redirect: 'manual',
       });
+      data = await res.json().catch(() => null);
     } catch {
       throw new EmaGrantError('temporarily_unavailable', 'Generect could not be reached. Try again.', 503);
     } finally {
       clearTimeout(timer);
     }
-    const data = (await res.json().catch(() => null)) as any;
+    if (controller.signal.aborted) {
+      throw new EmaGrantError('temporarily_unavailable', 'Generect did not answer in time. Try again.', 503);
+    }
     if (res.ok && data && typeof data === 'object') return data;
     // A person the API refuses comes back as a 400, 404 or 409 with
     // `{error, error_description}`. Any other 4xx (our service key refused, the
