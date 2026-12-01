@@ -149,6 +149,11 @@ issuer URL (`https://identity.anthropic.com/issuers/<id>`) in the app
    token: Claude trades a fresh assertion when it expires, and removing a person
    from the Claude organization ends their access within that hour.
 
+An issuer we cannot reach, or a Generect API that does not answer, is a 503
+`temporarily_unavailable`, not a refusal. The `jti` is spent once check 9 passes,
+as the guide orders the checks: a request refused after that (wrong `resource`,
+API down) needs a new assertion, which Claude signs for every exchange.
+
 A refusal is `{error, error_description}`; Claude shows the description in its
 **Test connection** panel. Every request logs one `ema_grant` line (outcome, `iss`,
 `client_id`, team, reason) with email addresses redacted.

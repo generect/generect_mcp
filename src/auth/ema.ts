@@ -152,6 +152,11 @@ export function publishedResources(): string[] {
   return [normalizeResource(getMcpEndpointUrl())!];
 }
 
+function positiveInt(raw: string | undefined, fallback: number): number {
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= 1 ? Math.floor(n) : fallback;
+}
+
 // ---------------------------------------------------------------------------
 // Check 9: replay. Each `jti` from an issuer is accepted once and remembered
 // until `exp` plus the clock skew. In memory: the server runs as one process
@@ -161,7 +166,7 @@ export function publishedResources(): string[] {
 export class JtiStore {
   private seen = new Map<string, number>();
   constructor(
-    private readonly max = Number(process.env.MCP_EMA_JTI_MAX || '100000'),
+    private readonly max = positiveInt(process.env.MCP_EMA_JTI_MAX, 100_000),
     private readonly now = () => Date.now(),
   ) {}
 
@@ -243,9 +248,11 @@ export class IssuerKeys {
     try {
       config = (await this.fetchJson(`${iss}/.well-known/openid-configuration`)).body;
     } catch (e) {
+      // Unreachable is not a verdict on the assertion: Claude may try again.
       throw new EmaGrantError(
-        'invalid_grant',
+        'temporarily_unavailable',
         `Could not read the issuer's configuration: ${e instanceof Error ? e.message : String(e)}`,
+        503,
       );
     }
     if (!config || typeof config !== 'object' || config.issuer !== iss) {
@@ -256,9 +263,11 @@ export class IssuerKeys {
     try {
       fetched = await this.fetchJson(config.jwks_uri);
     } catch (e) {
+      // Unreachable is not a verdict on the assertion: Claude may try again.
       throw new EmaGrantError(
-        'invalid_grant',
+        'temporarily_unavailable',
         `Could not read the issuer's keys: ${e instanceof Error ? e.message : String(e)}`,
+        503,
       );
     }
     const jwks = fetched.body;

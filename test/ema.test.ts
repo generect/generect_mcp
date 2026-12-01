@@ -302,6 +302,31 @@ test('refused: issuers that are not Claude issuer URLs, without asking the API',
   assert.deepEqual(world.fetches, []);
 });
 
+test('an issuer we cannot reach is a 503 to retry, not a refusal', async () => {
+  const down = {
+    ...d,
+    keys: new ema.IssuerKeys(async () => {
+      throw new Error('connect ETIMEDOUT');
+    }),
+  };
+  await assert.rejects(
+    ema.exchangeAssertion({ assertion: await assertion(), clientId: CLAUDE, resource: undefined }, down),
+    (e: any) => e.error === 'temporarily_unavailable' && e.status === 503,
+  );
+});
+
+test('a bad MCP_EMA_JTI_MAX keeps the default cap', () => {
+  process.env.MCP_EMA_JTI_MAX = 'lots';
+  try {
+    const s = new ema.JtiStore();
+    for (let i = 0; i < 3; i++) s.claim(ISS, `j${i}`, 4_000_000_000);
+    assert.equal(s.size, 3);
+    assert.equal((s as any).max, 100_000);
+  } finally {
+    delete process.env.MCP_EMA_JTI_MAX;
+  }
+});
+
 test("refused: the issuer's configuration names another issuer", async () => {
   world.configIssuer = 'https://identity.anthropic.com/issuers/someone_else';
   await refused(exchange(await assertion()), 'invalid_grant', /different issuer/);
