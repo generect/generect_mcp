@@ -2,6 +2,7 @@ import 'dotenv/config';
 import { createApp } from './app.js';
 import { VERSION } from './version.js';
 import { getPublicKeyJwk, assertEncryptionKeyConfigured } from './auth/index.js';
+import { assertEmaConfigured } from './auth/ema.js';
 
 // Entry point (pm2 runs dist/http.js). The routes live in app.ts so tests can run
 // them against a fake Generect API without starting a listener.
@@ -13,6 +14,7 @@ async function start() {
   // up and issuing forgeable tokens or encrypting with a source-visible key.
   await getPublicKeyJwk();
   assertEncryptionKeyConfigured();
+  assertEmaConfigured();
 
   const app = createApp();
   app.listen(port, () => {

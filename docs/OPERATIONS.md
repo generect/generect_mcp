@@ -112,6 +112,65 @@ curl -s -X POST https://mcp.generect.com/oauth/broker \
 CORS is not the control here — the server reflects any `Origin` (bearer auth,
 no cookies), so a working preflight proves nothing about the broker.
 
+### Claude auto-connect (Enterprise Managed Auth, PRO-2256)
+
+A Claude Team or Enterprise organization can connect its members to this server
+without each of them signing in. Claude signs a short identity assertion (ID-JAG)
+for the member, and `/oauth/token` trades it for an access token through
+`grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer`. Anthropic's contract:
+<https://claude.com/docs/connectors/building/enterprise-managed-auth>.
+Code: `src/auth/ema.ts`; tests: `test/ema.test.ts`.
+
+**Off by default.** With `MCP_EMA_ENABLED` unset, the grant answers
+`unsupported_grant_type` and the metadata is unchanged. On, the metadata lists the
+grant in `grant_types_supported` (Claude shows the **Auto-connect** row only then)
+and `authorization_grant_profiles_supported: ["urn:ietf:params:oauth:grant-profile:id-jag"]`.
+
+Who may sign in is decided by the Generect API, not here: the workspace is a
+Generect **team**, and its owner or admins register their Claude organization's
+issuer URL (`https://identity.anthropic.com/issuers/<id>`) in the app
+(api_parser `teams/auto_connect.py`, flag `pro-2256`). For each token request:
+
+1. The assertion's `iss` must be a Claude issuer URL, exactly. Identity-provider
+   (Okta) assertions are refused: Generect has no SSO to find the member by.
+2. `POST {GENERECT_API_BASE}/api/teams/ema/resolve/` `{iss, aud_tenant}` → the team
+   that registered the issuer. Asked **before** any key is fetched.
+3. This server runs the guide's checks: keys from `<iss>/.well-known/openid-configuration`
+   → `jwks_uri` (cached per `Cache-Control`, refetched once per 30 s for an unknown
+   `kid`; keys in the JWT header are never used), signature ES256/RS256 only, `typ`
+   `oauth-id-jag+jwt`, `aud` = our `issuer` exactly, `client_id` claim = the request's,
+   `sub`, `exp`/`iat` with 60 s skew, `jti` once per issuer, and `resource` (request
+   parameter and claim) = this server's `/mcp` (`invalid_target` otherwise).
+4. `POST {GENERECT_API_BASE}/api/teams/ema/exchange/` `{assertion, client_id}` → the
+   member's API key. The API verifies the assertion again (signature included),
+   finds the member by email among the team's members, and refuses an unverified
+   address or an inactive account. The service key alone gets nobody's key.
+5. The access token is the usual one, but lives one hour and comes with no refresh
+   token: Claude trades a fresh assertion when it expires, and removing a person
+   from the Claude organization ends their access within that hour.
+
+A refusal is `{error, error_description}`; Claude shows the description in its
+**Test connection** panel. Every request logs one `ema_grant` line (outcome, `iss`,
+`client_id`, team, reason) with email addresses redacted.
+
+| Var | Default | Effect |
+|-----|---------|--------|
+| `MCP_EMA_ENABLED` | unset (off) | `true` turns the grant and its metadata on |
+| `MCP_EMA_SERVICE_KEY` | — | Sent as `X-Generect-Ema-Key` to `/api/teams/ema/*`; the API's `MCP_EMA_SERVICE_KEY`. Required in production when enabled (startup fails without it) |
+| `MCP_EMA_ACCESS_TOKEN_TTL_SECONDS` | `3600` | Lifetime of a token from this grant (capped at a day) |
+| `MCP_EMA_CLIENT_IDS` | `https://claude.ai/oauth/mcp-oauth-client-metadata` | Clients allowed to use the grant (comma-separated). Add `…/confidential_client` only if `private_key_jwt` is ever advertised |
+| `MCP_EMA_RATE_MAX` | `600` | Grant requests per IP per minute |
+| `MCP_EMA_JTI_MAX` | `100000` | Replay-store capacity; a full store refuses (never forgets early) |
+
+The API side needs `MCP_EMA_SERVICE_KEY` (same value), `MCP_EMA_AUDIENCE` (this
+server's `OAUTH_BASE_URL`, `https://mcp.generect.com` in production) and the task
+flag `pro-2256`. The `issuer` in our metadata must never change, not even by a
+trailing slash: Claude-issued sign-ins of organizations already set up would stop.
+
+The replay store is in memory, which is correct only because the server runs as
+one process (`ecosystem.config.cjs`). Before running several instances, move it
+to a shared store.
+
 ## Running locally
 
 ### From a checkout
@@ -338,6 +397,7 @@ docker run --rm \
 | `MCP_ALLOWED_REDIRECT_SCHEMES` | — | Extra allowed private-use URI schemes, `strict` only (comma-separated, e.g. `cursor,vscode`) |
 | `MCP_ALLOW_ANY_HTTPS_REDIRECT` | — | Legacy: opens https callbacks under `strict` (implied by `open`) |
 - **Log privacy** — prospect payloads are redacted from logs by default (`MCP_LOG_PAYLOADS=1` to opt in)
+- **Claude auto-connect** (off by default) — see [Claude auto-connect](#claude-auto-connect-enterprise-managed-auth-pro-2256): Claude-issued assertions only, the ten checks of Anthropic's guide, a second verification by the Generect API, one-hour tokens without refresh
 
 ## Maintenance
 
