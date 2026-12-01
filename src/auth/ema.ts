@@ -51,6 +51,13 @@ export const CLAUDE_ISSUER_HOST = 'identity.anthropic.com';
 /** Claude's public Client ID Metadata Document, the client_id Claude presents to us. */
 export const CLAUDE_PUBLIC_CLIENT_ID = 'https://claude.ai/oauth/mcp-oauth-client-metadata';
 
+// A setting that is not a positive number keeps its default: NaN would
+// silently switch a limit off.
+function positiveInt(raw: string | undefined, fallback: number): number {
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= 1 ? Math.floor(n) : fallback;
+}
+
 const CLOCK_SKEW_SECONDS = 60;
 const ALLOWED_ALGS = ['ES256', 'RS256'];
 const GENERECT_API_BASE = () => process.env.GENERECT_API_BASE || 'https://api.generect.com';
@@ -58,7 +65,7 @@ const BACKEND_TIMEOUT_MS = Number(process.env.MCP_UPSTREAM_TIMEOUT_MS || '15000'
 // Requests per IP per minute. Claude's servers present every member of an
 // organization from a few addresses, an assertion per member per hour, so this
 // is a ceiling against abuse, not a pace a real organization reaches.
-const RATE_MAX = Number(process.env.MCP_EMA_RATE_MAX || '600');
+const RATE_MAX = positiveInt(process.env.MCP_EMA_RATE_MAX, 600);
 const RATE_WINDOW_MS = 60 * 1000;
 
 export function emaEnabled(): boolean {
@@ -150,11 +157,6 @@ export function normalizeResource(value: string): string | null {
 /** The resources this authorization server issues tokens for: this deployment's /mcp. */
 export function publishedResources(): string[] {
   return [normalizeResource(getMcpEndpointUrl())!];
-}
-
-function positiveInt(raw: string | undefined, fallback: number): number {
-  const n = Number(raw);
-  return Number.isFinite(n) && n >= 1 ? Math.floor(n) : fallback;
 }
 
 // ---------------------------------------------------------------------------
