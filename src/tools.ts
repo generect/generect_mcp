@@ -278,6 +278,7 @@ async function callApi(fetcher: Fetcher, url: string, init: RequestInit, timeout
     const err: any = new Error(`Generect API responded with ${res.status}`);
     err.status = res.status;
     err.detail = data && typeof data === 'object' && 'detail' in data ? data.detail : data;
+    err.body = data;
     throw err;
   }
   return data;
@@ -288,29 +289,62 @@ async function callApi(fetcher: Fetcher, url: string, init: RequestInit, timeout
 function apiError(err: any) {
   const status = err?.status ?? null;
   const detail = err?.detail ?? null;
-  const insufficient = typeof detail === 'string' && /insufficient funds/i.test(detail);
+  const body = err?.body && typeof err.body === 'object' ? err.body : {};
+  const reason: string | null = typeof body.error === 'string' ? body.error : null;
+  // Every refusal for want of money is a 402, whatever it says: plan credits spent with extra usage off, a team
+  // wallet, a seat cap, an empty balance (PRO-2230). A few older paths still say it with a 400.
+  const insufficient = status === 402 || (typeof detail === 'string' && /insufficient funds/i.test(detail));
   const text = typeof detail === 'string' ? detail : JSON.stringify(detail ?? '');
+  const weekSpent = status === 429 && reason === 'weekly_search_limit';
   // Only the API's own thin-tier messages ("\"thin\" search is not ...") — any
   // other "... is not enabled" error from any other tool is not about thin.
   const quotaSpent = status === 429 && /free search quota/i.test(text);
   const thinUnavailable =
-    /thin\\?"? search is not (enabled|available)/i.test(text) || /`detail` filter is not supported/i.test(text);
-  const nextStep = insufficient
-    ? 'The account is out of credits. Nothing was charged. Call get_balance, tell the user the balance, and stop. Do not retry.'
-    : quotaSpent
-      ? 'You asked for detail "thin" explicitly and today\'s free thin-row quota is used up; nothing was charged. It resets at 00:00 UTC. Continuing now means detail "full", billed per row, so ask the user before switching.'
-      : thinUnavailable
-        ? 'You asked for detail "thin" explicitly and it is not available for this account. Nothing was charged. Repeat with detail "full" (or without detail) only if the user accepts the per-row price (get_balance shows it).'
-        : undefined;
+    /thin\\?"? search is not (enabled|available)/i.test(text) ||
+    /`detail` filter is not supported/i.test(text) ||
+    /`detail` is not a supported field/i.test(text);
+  const nextStep = weekSpent
+    ? weeklyLimitStep(body)
+    : insufficient
+      ? fundingStep(reason)
+      : quotaSpent
+        ? 'You asked for detail "thin" explicitly and today\'s free thin-row quota is used up; nothing was charged. It resets at 00:00 UTC. Continuing now means detail "full", billed per row, so ask the user before switching.'
+        : thinUnavailable
+          ? 'You asked for detail "thin" explicitly and it is not available for this account. Nothing was charged. Repeat with detail "full" (or without detail) only if the user accepts the per-row price (get_balance shows it).'
+          : undefined;
   return {
     ...result({
       error: String(err?.message ?? err),
       status,
       detail,
+      ...(reason ? { reason } : {}),
+      ...(body.plan_credits ? { plan_credits: body.plan_credits } : {}),
+      ...(body.weekly_search_rows ? { weekly_search_rows: body.weekly_search_rows } : {}),
+      ...(body.upgrade ? { upgrade: body.upgrade } : {}),
       ...(nextStep ? { next_step: nextStep } : {}),
     }),
     isError: true,
   } as any;
+}
+
+/** What to do after a 402, by the API's own `error` code. */
+function fundingStep(reason: string | null): string {
+  if (reason === 'extra_usage_off')
+    return "The plan's credits for this period are used up and extra usage is off, so the balance does not pay. Nothing was charged. Tell the user: plan_credits shows the plan's numbers and when it renews; extra usage can be turned on in Billing. Do not retry.";
+  if (reason === 'team_balance')
+    return 'The team balance cannot pay for this. Nothing was charged. Tell the user to ask the team owner to top it up. Do not retry.';
+  if (reason === 'seat_limit')
+    return 'This seat has reached the monthly limit its team owner set. Nothing was charged. Tell the user to ask the team owner. Do not retry.';
+  return "The account is out of credits. Nothing was charged. Call get_balance (the wallet and, on a credit plan, the plan's credits), tell the user, and stop. Do not retry.";
+}
+
+/** What to do once a credit plan's free full database rows for the week are spent (PRO-2230). */
+function weeklyLimitStep(body: any): string {
+  const resets = body?.weekly_search_rows?.resets_at;
+  const upgrade = body?.upgrade?.name
+    ? ` ${body.upgrade.name} includes ${body.upgrade.weekly_search_rows} rows a week: mention it if the user needs more.`
+    : '';
+  return `This week's free full database search rows on the plan are used up${resets ? ` (they reset at ${resets})` : ''}, and full rows are not sold past them. Nothing was charged. Search with detail "thin" instead (free up to its daily quota) and tell the user.${upgrade} Do not retry the full search.`;
 }
 
 const V1 = '/api/v1';
@@ -564,6 +598,8 @@ function thinRefusal(err: any): string | null {
   // That must NOT read as a realtime-only filter — auto mode would escalate every
   // default search to the pricier live endpoint. Measured on prod 2026-09-24.
   if (unsupportedFilters(err?.detail).includes('detail')) return 'not_supported';
+  // company-leads before its thin tier (api_parser PRO-2230): "`detail` is not a supported field for ..."
+  if (/`detail` is not a supported field/i.test(text)) return 'not_supported';
   return null;
 }
 
@@ -623,8 +659,9 @@ function notSent(why: string) {
 
 // ``detail`` on a database search. "thin" is the free tier (api_parser
 // search.v1.free_tier): whitelisted fields, $0, daily per-account quota. The
-// flat leads/companies database endpoints accept it; realtime and the
-// two-level company-leads endpoint do not, so it is only ever sent there.
+// database leads, companies and company-leads endpoints accept it (company-leads
+// since api_parser PRO-2230; before, it names `detail` an unknown field, and a
+// defaulted thin search falls back to full rows); realtime does not.
 type Detail = 'thin' | 'full';
 
 function detailParam(what: 'lead' | 'company') {
@@ -641,10 +678,7 @@ function detailParam(what: 'lead' | 'company') {
 }
 
 /** What a search will actually send: thin only where the API accepts it. */
-function resolveDetail(
-  args: any,
-  opts: { twoLevel?: boolean },
-): { thin: boolean; defaulted?: boolean; explicit?: boolean; conflict?: string } {
+function resolveDetail(args: any): { thin: boolean; defaulted?: boolean; explicit?: boolean; conflict?: string } {
   const asked: Detail | undefined = args?.detail;
   const mode: Mode = args?.mode ?? 'auto';
   if (asked === 'thin' && mode === 'realtime') {
@@ -653,14 +687,19 @@ function resolveDetail(
       conflict: 'detail "thin" exists only in database mode; realtime always returns full, billed rows.',
     };
   }
-  if (asked === 'thin' && opts.twoLevel) {
-    return {
-      thin: false,
-      conflict: 'detail "thin" is not available with company_filters (two-level search); drop one of them.',
-    };
-  }
-  const thin = (asked ?? 'thin') === 'thin' && mode !== 'realtime' && !opts.twoLevel;
+  const thin = (asked ?? 'thin') === 'thin' && mode !== 'realtime';
   return { thin, defaulted: thin && asked === undefined, explicit: thin && asked === 'thin' };
+}
+
+/** A credit plan's free full database rows this week, when the API reports them (PRO-2230). */
+function weeklyFacts(data: any): Record<string, unknown> {
+  const week = data?.meta?.weekly_search_rows;
+  if (!week) return {};
+  return {
+    weekly_search_rows: week,
+    weekly_note:
+      "Full rows free on the account's credit plan, counted against this week's rows (reset on Monday 00:00 UTC).",
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -1051,12 +1090,11 @@ const COMPANY_FILTERS = {
     .optional(),
   company_names: z
     .array(z.string())
-    .describe('Restrict to specific company names' + REALTIME_ONLY_NOTE)
+    .describe(
+      'Restrict to specific company names. Database mode too: as company_filters of search_leads one call takes the whole list (thousands of names), so a list of target accounts is one search, not one per company.',
+    )
     .optional(),
-  technologies: z
-    .array(z.string())
-    .describe('Technologies the company uses' + REALTIME_ONLY_NOTE)
-    .optional(),
+  technologies: z.array(z.string()).describe('Technologies the company uses (database: its specialities)').optional(),
   num_of_followers: z
     .array(z.string())
     .describe('LinkedIn follower buckets: "1-50","51-100","101-1000","1001-5000","5001+"' + REALTIME_ONLY_NOTE)
@@ -1079,7 +1117,7 @@ const COMPANY_FILTERS = {
     .optional(),
   linkedins_links: z
     .array(z.string())
-    .describe('Specific LinkedIn company URLs' + REALTIME_ONLY_NOTE)
+    .describe('Specific LinkedIn company URLs. Database mode too, like company_names.')
     .optional(),
   allow_unlisted_values: z
     .boolean()
@@ -1377,7 +1415,7 @@ export function registerTools(server: McpServer, fetcher: Fetcher, apiBase: stri
   loggedTool(
     registrar,
     'get_balance',
-    `Account balance, month-to-date usage and this account's own per-operation prices. ${priceTag('count_database')} balance_usd is the wallet; grants_usd is bonus and plan credit (sign-up bonus, perks, plan allowance), reported apart. Grants are spent first, but only on the operations each one covers: a promo perk or a plan allowance may not pay for API calls, and a perk never pays for phone numbers, so the two figures do not add up to what the account can spend. Useful before a batch of paid work (what the user can afford) and after it (what was spent). These are the account's real rates; prices in tool descriptions are list prices.`,
+    `Account balance, month-to-date usage and this account's own per-operation prices. ${priceTag('count_database')} balance_usd is the wallet; grants_usd is bonus and plan credit in dollars (sign-up bonus, perks, plan allowance), reported apart. On a credit plan, plan_credits gives the plan in its own credits: credits_per_month, credits_spent and credits_remaining this period, renews_at, extra_usage (whether the wallet pays once the credits are spent), pays_for_api (whether API calls such as generate_email, validate_email, find_phone and previews spend these credits first) and weekly_search_rows (free full database search rows left this week; null when the plan has none). An account can work while balance_usd is near zero when its plan pays: judge by plan_credits, not by the wallet alone. Grants are spent only on the operations each one covers: a promo perk may not pay for API calls and never pays for phone numbers, so the figures do not add up to what the account can spend. Useful before a batch of paid work (what the user can afford) and after it (what was spent). These are the account's real rates; prices in tool descriptions are list prices.`,
     {
       include_transactions: z
         .number()
@@ -1413,6 +1451,9 @@ export function registerTools(server: McpServer, fetcher: Fetcher, apiBase: stri
           preview_tier: account?.data?.preview_tier ?? null,
           cost: { operation: 'account', amount_charged_usd: 0, billed: 'free endpoint' },
         };
+        // null off a plan; absent from an API before PRO-2230
+        const planCredits = account?.data?.credits?.plan_credits;
+        if (planCredits !== undefined) out.plan_credits = planCredits;
         if (args?.include_prices !== false) {
           const book = await priceBook(Authorization, headers);
           out.your_prices_usd = book.prices;
@@ -1473,7 +1514,9 @@ export function registerTools(server: McpServer, fetcher: Fetcher, apiBase: stri
       company_filters: z
         .object(COMPANY_FILTERS)
         .partial()
-        .describe('Optional: only return leads at companies matching these filters (two-level ICP).')
+        .describe(
+          'Optional: only return leads at companies matching these filters (two-level ICP). A list of target accounts goes here as company_names or linkedins_links: one call for the whole list, thin and free by default like any database search.',
+        )
         .optional(),
       mode: modeParam('freshness is not critical'),
       detail: detailParam('lead'),
@@ -1493,7 +1536,7 @@ export function registerTools(server: McpServer, fetcher: Fetcher, apiBase: stri
         const gate = gateVocabulary(args, leadFilters, companyFilters);
         if (gate.blocking.length > 0) return vocabularyBlocked(gate.blocking);
 
-        const detail = resolveDetail(args, { twoLevel });
+        const detail = resolveDetail(args);
         if (detail.conflict) return notSent(detail.conflict);
 
         const book = await priceBook(Authorization, headers);
@@ -1546,6 +1589,7 @@ export function registerTools(server: McpServer, fetcher: Fetcher, apiBase: stri
           vocabulary_warnings: gate.warnings.length > 0 ? gate.warnings : undefined,
           cost: receipt(searchOp(mode, servedThin(mode, detail.thin, data, thin_unavailable)), data),
           ...thinFacts(mode, servedThin(mode, detail.thin, data, thin_unavailable), data, thin_unavailable),
+          ...weeklyFacts(data),
           leads: Array.isArray(leads) ? (compact ? leads.map(compactLead) : leads) : leads,
           next_page_args: nextPageArgs(args, Array.isArray(leads) ? leads : []),
         });
@@ -1578,7 +1622,7 @@ export function registerTools(server: McpServer, fetcher: Fetcher, apiBase: stri
         const gate = gateVocabulary(args, body);
         if (gate.blocking.length > 0) return vocabularyBlocked(gate.blocking);
 
-        const detail = resolveDetail(args, {});
+        const detail = resolveDetail(args);
         if (detail.conflict) return notSent(detail.conflict);
 
         const book = await priceBook(Authorization, headers);
@@ -1624,6 +1668,7 @@ export function registerTools(server: McpServer, fetcher: Fetcher, apiBase: stri
           vocabulary_warnings: gate.warnings.length > 0 ? gate.warnings : undefined,
           cost: receipt(searchOp(mode, servedThin(mode, detail.thin, data, thin_unavailable)), data),
           ...thinFacts(mode, servedThin(mode, detail.thin, data, thin_unavailable), data, thin_unavailable),
+          ...weeklyFacts(data),
           companies: Array.isArray(companies) ? (compact ? companies.map(compactCompany) : companies) : companies,
           next_page_args: nextPageArgs(args, Array.isArray(companies) ? companies : []),
         });
@@ -1982,6 +2027,8 @@ export function registerTools(server: McpServer, fetcher: Fetcher, apiBase: stri
         }
 
         const targets = batch.length > 0 ? batch : [args];
+        // the first refusal for want of money, whose reason and plan numbers the agent needs (SalesAR, 28.11)
+        let refusal: any = null;
         const settled = await Promise.all(
           targets.map(async t => {
             try {
@@ -1995,7 +2042,15 @@ export function registerTools(server: McpServer, fetcher: Fetcher, apiBase: stri
               );
               return { input: body, ...(data?.data ?? {}), amount_charged_usd: data?.meta?.amount_charged ?? null };
             } catch (err: any) {
-              return { input: t, error: String(err?.message ?? err), status: err?.status ?? null };
+              const reason = typeof err?.body?.error === 'string' ? err.body.error : undefined;
+              if (err?.status === 402 && refusal === null) refusal = err;
+              return {
+                input: t,
+                error: String(err?.message ?? err),
+                status: err?.status ?? null,
+                detail: err?.detail ?? null,
+                ...(reason ? { reason } : {}),
+              };
             }
           }),
         );
@@ -2014,6 +2069,13 @@ export function registerTools(server: McpServer, fetcher: Fetcher, apiBase: stri
               : 'per valid email found (a miss is free)',
             ...(probablyValid ? { not_billed_probably_valid: probablyValid } : {}),
           },
+          ...(refusal
+            ? {
+                refused_for_funds: settled.filter((r: any) => r?.status === 402).length,
+                next_step: fundingStep(typeof refusal.body?.error === 'string' ? refusal.body.error : null),
+                ...(refusal.body?.plan_credits ? { plan_credits: refusal.body.plan_credits } : {}),
+              }
+            : {}),
           results: settled,
         });
       } catch (err: unknown) {
