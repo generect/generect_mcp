@@ -1215,21 +1215,67 @@ test('search_leads: realtime without an explicit detail stays full and billed', 
   assert.ok(!('detail' in calls.find(c => /search/.test(c.url))!.body));
 });
 
-test('search_leads: two-level searches never send detail (company-leads has no thin tier)', async () => {
+test('search_leads: a two-level search is thin and free by default too (api_parser PRO-2230)', async () => {
   const { tools, calls } = harness([
     TIER_ROUTE,
-    { match: /company-leads/, body: { data: { leads: [LEAD_ROW] }, meta: { amount_charged: 0.01 } } },
+    {
+      match: /search\/database\/company-leads\//,
+      body: { data: { leads: [THIN_LEAD], results_count: 1 }, meta: { amount_charged: 0, free_tier: FREE_TIER } },
+    },
   ]);
-  await tools.search_leads({ job_titles: ['CEO'], company_filters: { industries: ['Software Development'] } }, EXTRA);
-  const call = calls.find(c => /company-leads/.test(c.url))!;
-  assert.ok(!('detail' in call.body));
-  const refused = out(
+  const r = out(
     await tools.search_leads(
-      { job_titles: ['CEO'], company_filters: { industries: ['Software Development'] }, detail: 'thin' },
+      { job_titles: ['CTO'], company_filters: { company_names: ['Stripe', 'Revolut', 'Wise'] } },
       EXTRA,
     ),
   );
-  assert.equal(refused.status, 'not_sent');
+  const call = calls.find(c => /company-leads/.test(c.url))!;
+  assert.equal(call.body.detail, 'thin');
+  assert.deepEqual(call.body.company_search_criteria, { company_names: ['Stripe', 'Revolut', 'Wise'] });
+  assert.equal(r.cost.operation, 'search_thin');
+  assert.equal(r.detail, 'thin');
+});
+
+test('search_leads: company-leads without the thin tier falls back to full rows, as before', async () => {
+  const { tools, calls } = harness([
+    TIER_ROUTE,
+    {
+      match: /search\/database\/company-leads\//,
+      respond: body =>
+        body?.detail === 'thin'
+          ? {
+              status: 400,
+              body: {
+                status: 'error',
+                status_code: 400,
+                detail: { detail: ['`detail` is not a supported field for database company-leads search.'] },
+              },
+            }
+          : { body: { data: { leads: [LEAD_ROW] }, meta: { amount_charged: 0.01 } } },
+    },
+  ]);
+  const r = out(
+    await tools.search_leads({ job_titles: ['CEO'], company_filters: { industries: ['Software Development'] } }, EXTRA),
+  );
+  const [thin, full] = calls.filter(c => /company-leads/.test(c.url));
+  assert.equal(thin.body.detail, 'thin');
+  assert.ok(!('detail' in full.body));
+  assert.equal(r.thin_unavailable, 'not_supported');
+  assert.ok(!calls.some(c => /realtime/.test(c.url)), 'never escalated because of detail');
+});
+
+test('search_leads: full rows free on a credit plan carry the week', async () => {
+  const week = { limit: 50000, used: 30, left: 49970, resets_at: '2026-12-07T00:00:00+00:00' };
+  const { tools } = harness([
+    TIER_ROUTE,
+    {
+      match: /search\/database\/leads\//,
+      body: { data: { leads: [LEAD_ROW] }, meta: { amount_charged: 0, weekly_search_rows: week } },
+    },
+  ]);
+  const r = out(await tools.search_leads({ job_titles: ['CEO'], detail: 'full' }, EXTRA));
+  assert.deepEqual(r.weekly_search_rows, week);
+  assert.equal(r.cost.amount_charged_usd, 0);
 });
 
 const QUOTA_SPENT = {
@@ -1854,4 +1900,110 @@ test('filter texts: locations as Generect lists them, sub_industries as the API 
     /Default false: each selected industry also matches its sub-industries/,
   );
   assert.match(describe('search_companies', 'sub_industries'), /true: only the industries named/);
+});
+
+// ---------------------------------------------------------------------------
+// Credit plans (api_parser PRO-2230)
+// ---------------------------------------------------------------------------
+
+const PLAN_CREDITS = {
+  plan: 'agency-24k-commit',
+  plan_name: 'Agency 24k',
+  credits_per_month: 24000,
+  credits_spent: 24000,
+  credits_remaining: 0,
+  renews_at: '2026-12-09T00:24:38+00:00',
+  pays_for_api: true,
+  weekly_search_rows: { limit: 50000, used: 120, left: 49880, resets_at: '2026-12-07T00:00:00+00:00' },
+  extra_usage: false,
+};
+
+test('generate_email: a 402 with the plan spent says so, with the plan, and stops', async () => {
+  const { tools } = harness([
+    TIER_ROUTE,
+    {
+      match: /email\/find\//,
+      status: 402,
+      body: {
+        status: 'error',
+        status_code: 402,
+        detail: "Your plan's credits are used up. Turn on extra usage in Billing to keep working from your balance.",
+        error: 'extra_usage_off',
+        plan_credits: PLAN_CREDITS,
+      },
+    },
+  ]);
+  const r = await tools.generate_email({ lead_id: 'ACwAAA1' }, EXTRA);
+  const failed = JSON.stringify(out(r));
+  assert.match(failed, /extra usage is off/);
+  assert.match(failed, /Do not retry/);
+  assert.match(failed, /agency-24k-commit/);
+});
+
+test('search_leads: any 402 is a funding refusal, whatever its wording', async () => {
+  const { tools, calls } = harness([
+    TIER_ROUTE,
+    {
+      match: /search\/database\/leads\//,
+      status: 402,
+      body: { status: 'error', status_code: 402, detail: 'NotEnoughCreditsError' },
+    },
+  ]);
+  const r = await tools.search_leads({ job_titles: ['CEO'], detail: 'full' }, EXTRA);
+  assert.equal(r.isError, true);
+  assert.match(out(r).next_step, /out of credits/);
+  assert.ok(!calls.some(c => /realtime/.test(c.url)));
+});
+
+test('search_leads: the week of free full rows spent points at thin and the bigger plan', async () => {
+  const { tools } = harness([
+    TIER_ROUTE,
+    {
+      match: /search\/database\/leads\//,
+      status: 429,
+      body: {
+        status: 'error',
+        status_code: 429,
+        detail: "This week's 50,000 free database search rows on Agency 24k are used up.",
+        error: 'weekly_search_limit',
+        weekly_search_rows: { limit: 50000, used: 50000, left: 0, resets_at: '2026-12-07T00:00:00+00:00' },
+        upgrade: { plan: 'agency-34k-monthly', name: 'Agency 34k', weekly_search_rows: 100000 },
+      },
+    },
+  ]);
+  const r = await tools.search_leads({ job_titles: ['CEO'], detail: 'full' }, EXTRA);
+  assert.equal(r.isError, true);
+  const body = out(r);
+  assert.equal(body.reason, 'weekly_search_limit');
+  assert.match(body.next_step, /detail "thin"/);
+  assert.match(body.next_step, /Agency 34k/);
+  assert.equal(body.upgrade.plan, 'agency-34k-monthly');
+});
+
+test('get_balance: a credit plan is reported in its own credits beside the wallet', async () => {
+  const { tools } = harness([
+    TIER_ROUTE,
+    {
+      match: /accounts\/me\//,
+      body: {
+        data: { email: 'a@b.c', credits: { wallet_usd: 0.03, plan_usd: 0, perk_usd: 0, plan_credits: PLAN_CREDITS } },
+      },
+    },
+  ]);
+  const r = out(await tools.get_balance({ include_prices: false }, EXTRA));
+  assert.deepEqual(r.plan_credits, PLAN_CREDITS);
+  assert.equal(r.balance_usd, 0.03);
+});
+
+test('get_balance: off a plan plan_credits is null; an API before it leaves it out', async () => {
+  const { tools } = harness([
+    TIER_ROUTE,
+    { match: /accounts\/me\//, body: { data: { email: 'a@b.c', credits: { wallet_usd: 5, plan_credits: null } } } },
+  ]);
+  assert.equal(out(await tools.get_balance({ include_prices: false }, EXTRA)).plan_credits, null);
+  const old = harness([
+    TIER_ROUTE,
+    { match: /accounts\/me\//, body: { data: { email: 'a@b.c', credits: { wallet_usd: 5 } } } },
+  ]);
+  assert.ok(!('plan_credits' in out(await old.tools.get_balance({ include_prices: false }, EXTRA))));
 });

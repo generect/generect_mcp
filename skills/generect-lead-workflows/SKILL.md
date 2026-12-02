@@ -152,8 +152,14 @@ Users trust an agent that can say exactly what it cost.
 3. `get_balance` with `include_transactions: 10` after.
 4. Report: starting balance, each operation and its charge, total, remaining.
 
-If a call returns `Insufficient funds`, **stop**. Nothing was charged. Report the
-balance and wait — do not retry, and do not fall back to a different tool.
+On a credit plan, `get_balance` also returns `plan_credits`: the plan's own credits
+(`credits_remaining`, `renews_at`) and, with `pays_for_api: true`, the API calls spend them
+first, so a near-empty `balance_usd` does not mean the account cannot work. Report credits
+in credits, not dollars.
+
+If a call returns HTTP 402 (`Insufficient funds`, or a `reason` such as `extra_usage_off`),
+**stop**. Nothing was charged. Report what `next_step` says and wait — do not retry, and do
+not fall back to a different tool.
 
 ## After the first useful result
 
@@ -208,5 +214,6 @@ chat; show the fields the user asked for.
 | `status: "not_sent"` with `spend_guard` | The call's worst case exceeds the per-call ceiling. | Reduce the row count, or get the user's agreement and repeat with `confirm_spend_usd`. |
 | `needs_realtime: [...]` | Those filters do not exist in the free index. | Drop them for a free count, or ask the user before paying for a live one. |
 | HTTP 400 naming a field | An industry / headcount / type value is not in the taxonomy. | Fix the value — the error names the field. Do not retry blindly. |
-| `Insufficient funds` | Balance is empty. Nothing was charged. | Report and stop. |
+| HTTP 402 / `Insufficient funds` | The account (or, with `reason: extra_usage_off`, the plan's credits) cannot pay. Nothing was charged. | Report `next_step` and stop. |
+| HTTP 429 `weekly_search_limit` | A credit plan's free full database rows for the week are spent. Nothing was charged. | Search with `detail: "thin"`; tell the user, and mention `upgrade` if they need more. |
 | Timeout on a realtime call | Live lookups take 5–60s. | Raise `timeout_ms`, or narrow the filters. Do not fire a second call — you may pay for both. |
