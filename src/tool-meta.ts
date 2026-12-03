@@ -167,6 +167,10 @@ export const TOOL_META: Record<string, ToolMeta> = {
       job_id: z.string().optional(),
       job: z.any().optional(),
       results: z.any().optional(),
+      // While the job runs, after waiting for it (PRO-2278).
+      still_running: z.boolean().optional(),
+      waited_seconds: z.number().optional(),
+      next_step: z.string().optional(),
     },
   },
   health: {
