@@ -1,11 +1,39 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { z } from 'zod';
+import { Client } from '@modelcontextprotocol/client';
+import { AjvJsonSchemaValidator } from '@modelcontextprotocol/client/validators/ajv';
+import { InMemoryTransport } from '@modelcontextprotocol/server';
 import { registerTools } from '../src/tools.ts';
 import { registerResources } from '../src/resources.ts';
+import { createMcpServer } from '../src/mcp-server.ts';
 import { ctxWith } from './helpers-ctx.ts';
 import { resetPriceBookCache, listPrice, type Operation } from '../src/pricing.ts';
 import { TOOL_META, TOOL_ORDER } from '../src/tool-meta.ts';
+
+// A client checks every successful result against the JSON Schema that tools/list publishes, and
+// that schema has additionalProperties: false on every object, nested ones included. A key the
+// schema does not list is a protocol error in Claude, and on a paid call the API has already
+// charged. z.strictObject(shape) is strict at the top level only, so it let a stray key inside `cost`
+// through (PRO-2027's not_billed_probably_valid, found on 03.12). This checks the way the SDK
+// client does: the published schema, the client's own validator.
+let publishedOutputSchemas: Promise<Map<string, any>> | undefined;
+async function clientRejects(name: string, structuredContent: unknown): Promise<string | null> {
+  publishedOutputSchemas ??= (async () => {
+    const server = createMcpServer(fetch, 'https://api.example.test', '');
+    const [a, b] = InMemoryTransport.createLinkedPair();
+    await server.connect(a);
+    const client = new Client({ name: 'output-schema-test', version: '0' });
+    await client.connect(b);
+    const { tools } = await client.listTools();
+    await client.close();
+    return new Map(tools.map(t => [t.name, t.outputSchema]));
+  })();
+  const schema = (await publishedOutputSchemas).get(name);
+  assert.ok(schema, `${name} publishes no outputSchema`);
+  const verdict = new AjvJsonSchemaValidator().getValidator(schema)(structuredContent);
+  return verdict.valid ? null : (verdict.errorMessage ?? 'does not match');
+}
 
 // Register the tools against a fake McpServer that captures handlers, and a fake
 // fetcher driven by URL matchers. This exercises the real args -> Generect-API
@@ -1093,13 +1121,8 @@ test("every successful payload validates against the tool's own output schema", 
     assert.ok(ARGS[name], `no probe args for ${name}`);
     const res: any = await tools[name](ARGS[name], EXTRA);
     if (res?.isError) continue; // the SDK skips validation on error results
-    // Strict, as clients see it: the published JSON Schema has additionalProperties: false.
-    const schema = z.strictObject(TOOL_META[name].outputSchema);
-    const parsed = schema.safeParse(res.structuredContent);
-    assert.ok(
-      parsed.success,
-      `${name} payload does not match its outputSchema: ${JSON.stringify(parsed.success ? {} : parsed.error.issues)}`,
-    );
+    const rejected = await clientRejects(name, res.structuredContent);
+    assert.equal(rejected, null, `${name} payload does not match its outputSchema`);
   }
 });
 
@@ -1536,11 +1559,8 @@ test('search_leads / search_companies: every thin outcome validates against the 
       assert.notEqual(res.isError, true, `${tool} ${label}: ${JSON.stringify(res.structuredContent)}`);
       assert.equal(res.structuredContent.returned, 1, `${tool} ${label}: rows must come back`);
       assert.equal(res.structuredContent.detail, detail, `${tool} ${label}: the case must reach its thin branch`);
-      const parsed = z.strictObject(TOOL_META[tool].outputSchema).safeParse(res.structuredContent);
-      assert.ok(
-        parsed.success,
-        `${tool} ${label} does not match its outputSchema: ${JSON.stringify(parsed.success ? {} : parsed.error.issues)}`,
-      );
+      const rejected = await clientRejects(tool, res.structuredContent);
+      assert.equal(rejected, null, `${tool} ${label} does not match its outputSchema`);
     }
   }
 });
@@ -2006,4 +2026,200 @@ test('get_balance: off a plan plan_credits is null; an API before it leaves it o
     { match: /accounts\/me\//, body: { data: { email: 'a@b.c', credits: { wallet_usd: 5 } } } },
   ]);
   assert.ok(!('plan_credits' in out(await old.tools.get_balance({ include_prices: false }, EXTRA))));
+});
+
+test('credit-plan payloads (PRO-2230) validate against the output schemas clients check', async () => {
+  // A client validates structuredContent with additionalProperties: false and turns a key the
+  // schema does not list into a protocol error. On 03.12 in Claude Code against the sandbox (the
+  // api_parser flag on), get_balance failed for an account on a plan and off one, and every full
+  // search on Agency 34k failed with "data must NOT have additional properties", so the agent
+  // gave up with no leads.
+  const strict = async (name: string, res: any) => {
+    assert.notEqual(res?.isError, true, `${name}: ${JSON.stringify(res?.structuredContent)}`);
+    assert.equal(await clientRejects(name, res.structuredContent), null, name);
+  };
+  const WEEK = { limit: 100000, used: 15, left: 99985, resets_at: '2026-12-07T00:00:00+00:00' };
+
+  for (const planCredits of [PLAN_CREDITS, null]) {
+    const { tools } = harness([
+      TIER_ROUTE,
+      {
+        match: /accounts\/me\//,
+        body: { data: { email: 'a@b.c', credits: { wallet_usd: 5, plan_usd: 1, plan_credits: planCredits } } },
+      },
+    ]);
+    const res = await tools.get_balance({}, EXTRA);
+    assert.ok('plan_credits' in out(res));
+    await strict('get_balance', res);
+  }
+
+  const searches = harness([
+    TIER_ROUTE,
+    {
+      match: /search\/database\/companies\//,
+      body: {
+        data: { companies: [{ id: '1', name: 'X' }], results_count: 1 },
+        meta: { amount_charged: 0, weekly_search_rows: WEEK },
+      },
+    },
+    {
+      match: /search\/database\/(leads|company-leads)\//,
+      body: { data: { leads: [LEAD_ROW], results_count: 9 }, meta: { amount_charged: 0, weekly_search_rows: WEEK } },
+    },
+  ]);
+  const flat = await searches.tools.search_leads({ job_titles: ['CEO'], detail: 'full' }, EXTRA);
+  assert.deepEqual(out(flat).weekly_search_rows, WEEK);
+  await strict('search_leads', flat);
+  const twoLevel = await searches.tools.search_leads(
+    { company_filters: { company_names: ['Accenture', 'Devoteam'] }, job_titles: ['CEO'], detail: 'full' },
+    EXTRA,
+  );
+  assert.deepEqual(out(twoLevel).weekly_search_rows, WEEK);
+  await strict('search_leads', twoLevel);
+  const companies = await searches.tools.search_companies(
+    { industries: ['Staffing and Recruiting'], detail: 'full' },
+    EXTRA,
+  );
+  assert.deepEqual(out(companies).weekly_search_rows, WEEK);
+  await strict('search_companies', companies);
+
+  const refused = harness([
+    TIER_ROUTE,
+    {
+      match: /email\/find\//,
+      status: 402,
+      body: {
+        status: 'error',
+        status_code: 402,
+        detail: "Your plan's credits are used up.",
+        error: 'extra_usage_off',
+        plan_credits: PLAN_CREDITS,
+      },
+    },
+  ]);
+  for (const args of [{ lead_id: 'ACwAAA1' }, { candidates: [{ lead_id: 'ACwAAA1' }, { lead_id: 'ACwAAA2' }] }]) {
+    const res = await refused.tools.generate_email(args, EXTRA);
+    assert.ok(out(res).refused_for_funds >= 1);
+    await strict('generate_email', res);
+  }
+});
+
+test('generate_email: a "Probably valid" address and the 50-lead bulk cap pass the client schema check', async () => {
+  // PRO-2027 has been on in production since 01.12: a "Probably valid" address (email_status
+  // catchall_unverified) is delivered free, and the receipt counts it in
+  // cost.not_billed_probably_valid. The schema did not list that key. On 03.12 in Claude Code
+  // every lookup that returned such an address failed with "data/cost must NOT have additional
+  // properties": the agent lost the whole batch of 10, the API had charged for the confirmed
+  // addresses in it, and the agent paid for them again on its retries.
+  const row = (email: string, status: string) => ({ email, valid_email: email, exist: 'yes', email_status: status });
+  const { tools } = harness([
+    TIER_ROUTE,
+    { match: /email\/find\/bulk\//, body: { data: null, meta: { job_id: 'j', status: 'pending' } } },
+    {
+      match: /email\/find\/$/,
+      respond: (body: any) =>
+        body?.lead_id === 'ACwAAA2'
+          ? { body: { data: row('b@catchall.test', 'catchall_unverified'), meta: { amount_charged: 0 } } }
+          : { body: { data: row('a@verified.test', 'verified'), meta: { amount_charged: 0.0117 } } },
+    },
+  ]);
+
+  const rejected: string[] = [];
+  const check = async (label: string, res: any) => {
+    const why = await clientRejects('generate_email', out(res));
+    if (why) rejected.push(`${label}: ${why}`);
+  };
+
+  const one = await tools.generate_email({ lead_id: 'ACwAAA2' }, EXTRA);
+  assert.notEqual(one.isError, true, JSON.stringify(out(one)));
+  assert.equal(out(one).cost.not_billed_probably_valid, 1);
+  await check('one "Probably valid" lookup', one);
+
+  const batch = await tools.generate_email({ candidates: [{ lead_id: 'ACwAAA1' }, { lead_id: 'ACwAAA2' }] }, EXTRA);
+  assert.notEqual(batch.isError, true, JSON.stringify(out(batch)));
+  assert.equal(out(batch).requested, 2);
+  assert.equal(out(batch).cost.amount_charged_usd, 0.0117);
+  assert.equal(out(batch).cost.not_billed_probably_valid, 1);
+  await check('a batch with one "Probably valid" address', batch);
+
+  const bulk = await tools.generate_email(
+    { candidates: Array.from({ length: 51 }, (_, i) => ({ lead_id: `ACwAAA${i}` })) },
+    EXTRA,
+  );
+  assert.notEqual(bulk.isError, true, JSON.stringify(out(bulk)));
+  assert.equal(out(bulk).dropped, 1);
+  assert.match(out(bulk).note, /max 50/);
+  await check('more than 50 candidates', bulk);
+
+  assert.deepEqual(rejected, []);
+});
+
+test('answers that are not errors pass the client schema check: refusals, guards, batches', async () => {
+  // The client skips the check only on isError results. A refusal that charged nothing (unknown
+  // vocabulary, the spend ceiling, a detail/mode conflict) and a batch answer reach it as
+  // successes, so a key their schema does not list turns the refusal into a protocol error and
+  // the agent never reads why. Found on 03.12 by a pass over every result() in src/tools.ts.
+  const { tools } = harness([
+    TIER_ROUTE,
+    {
+      match: /\/profile\/resolve\/bulk\//,
+      body: {
+        data: [RESOLVED, { input: 'not a linkedin reference', error: 'Not a LinkedIn profile URL or id.' }],
+        meta: { total: 2, resolved: 1, amount_charged: 0.0005 },
+      },
+    },
+  ]);
+  const cases: Array<[string, string, any, (r: any) => void]> = [
+    [
+      'resolve_profile',
+      'a batch',
+      { profiles: ['https://www.linkedin.com/in/ACwAAA0pmqQBms', 'not a linkedin reference'] },
+      r => assert.equal(r.total, 2),
+    ],
+    [
+      'search_leads',
+      'detail "thin" in realtime mode',
+      { job_titles: ['CEO'], detail: 'thin', mode: 'realtime' },
+      r => assert.match(r.why, /only in database mode/),
+    ],
+    [
+      'search_companies',
+      'detail "thin" in realtime mode',
+      { industries: ['Software Development'], detail: 'thin', mode: 'realtime' },
+      r => assert.match(r.why, /only in database mode/),
+    ],
+    [
+      'start_bulk_job',
+      'a 50-phone job above the spend ceiling',
+      { job_type: 'phone_find', items: Array.from({ length: 50 }, (_, i) => ({ lead_id: `id-${i}` })) },
+      r => assert.equal(r.spend_guard.worst_case_usd, 20),
+    ],
+    [
+      'count_leads',
+      'an unknown industry',
+      { job_titles: ['CEO'], company_industries: ['Fintech'] },
+      r => assert.equal(r.blocked_by_vocabulary.length, 1),
+    ],
+    [
+      'count_companies',
+      'a bad headcount bucket',
+      { industries: ['Software Development'], headcounts: ['50-200'] },
+      r => assert.equal(r.blocked_by_vocabulary.length, 1),
+    ],
+    [
+      'search_leads',
+      'an unknown industry',
+      { job_titles: ['CEO'], company_industries: ['Fintech'] },
+      r => assert.equal(r.blocked_by_vocabulary.length, 1),
+    ],
+  ];
+  const rejected: string[] = [];
+  for (const [tool, label, args, reached] of cases) {
+    const res: any = await tools[tool](args, EXTRA);
+    assert.notEqual(res.isError, true, `${tool}, ${label}: ${JSON.stringify(out(res))}`);
+    reached(out(res));
+    const why = await clientRejects(tool, out(res));
+    if (why) rejected.push(`${tool}, ${label}: ${why}`);
+  }
+  assert.deepEqual(rejected, []);
 });
