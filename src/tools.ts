@@ -2021,7 +2021,8 @@ export function registerTools(server: McpServer, fetcher: Fetcher, apiBase: stri
             submitted: leads.length,
             ...(batch.length > 50 ? { dropped: batch.length - 50, note: 'Bulk accepts max 50 per request.' } : {}),
             job: data?.meta ?? data,
-            next_step: 'Poll get_bulk_job with job_type:"email_find" and this job_id.',
+            next_step:
+              'Poll get_bulk_job with job_type:"email_find" and this job_id; it waits while the job runs (a minute or two for 50). Do not look these people up with generate_email meanwhile: that charges them twice.',
             cost: receipt('email_find', data),
           });
         }
@@ -2171,6 +2172,16 @@ export function registerTools(server: McpServer, fetcher: Fetcher, apiBase: stri
     },
   };
 
+  // PRO-2278: a bulk job reports `processed` only when it ends, so an agent polling every few seconds saw
+  // `processed: 0` for a minute, took the job for stuck and looked the same people up live: billed twice.
+  // While a job runs, get_bulk_job waits for it and says plainly that it is running and already paid for.
+  const BULK_RUNNING = new Set(['pending', 'processing']);
+  const BULK_WAIT_DEFAULT_S = 20;
+  const BULK_WAIT_MAX_S = 45;
+  const BULK_RUNNING_STEP =
+    'Still running, not stuck: processed stays 0 until the job ends, and a job of 50 takes a minute or two (realtime enrichment longer). Its cost is already reserved. Do not look the same records up with generate_email, find_phone or enrich_* while it runs: that charges them a second time. Call get_bulk_job again with the same job_id; it waits for the job itself.';
+  const bulkRunning = (data: any) => BULK_RUNNING.has(String(data?.meta?.status ?? ''));
+
   // 14. start_bulk_job
   loggedTool(
     registrar,
@@ -2237,7 +2248,7 @@ export function registerTools(server: McpServer, fetcher: Fetcher, apiBase: stri
           reserved_worst_case_usd: estimate(book, op, items.length),
           reservation_note:
             'The worst case above is reserved now. Records that are not found are refunded; email/phone misses are never charged.',
-          next_step: `Poll get_bulk_job with job_type:"${args.job_type}" and the job_id from job.`,
+          next_step: `Poll get_bulk_job with job_type:"${args.job_type}" and the job_id from job; it waits while the job runs (a minute or two for 50). Do not look the same records up with another tool meanwhile: that charges them twice.`,
         });
       } catch (err: unknown) {
         return apiError(err);
@@ -2249,12 +2260,20 @@ export function registerTools(server: McpServer, fetcher: Fetcher, apiBase: stri
   loggedTool(
     registrar,
     'get_bulk_job',
-    `Status and results of a bulk job. ${priceTag('count_database')} Polling is free (the work was billed at submit time); a few seconds between polls is enough.`,
+    `Status and results of a bulk job. ${priceTag('count_database')} Polling is free (the work was billed at submit time). While the job runs, this call waits for it up to wait_seconds before answering. processed stays 0 until the job ends, and a job of 50 takes a minute or two (realtime enrichment longer). Looking the same records up with another tool while the job runs charges them twice.`,
     {
       job_type: z
         .enum(['email_find', 'phone_find', 'enrich_leads', 'enrich_companies'])
         .describe('Same job_type used at submit.'),
       job_id: z.string().describe('job_id returned by start_bulk_job.'),
+      wait_seconds: z
+        .number()
+        .min(0)
+        .max(BULK_WAIT_MAX_S)
+        .describe(
+          `How long to wait for a running job before answering. Default ${BULK_WAIT_DEFAULT_S}; 0 answers at once.`,
+        )
+        .optional(),
       timeout_ms: PAGING.timeout_ms,
     },
     async (args, extra) => {
@@ -2263,17 +2282,41 @@ export function registerTools(server: McpServer, fetcher: Fetcher, apiBase: stri
         const headers = apiHeaders(Authorization);
         const route = BULK_ROUTES[args.job_type];
         if (!route) throw Object.assign(new Error(`Unknown job_type: ${args.job_type}`), { status: 400 });
-        const data = await callApi(
-          fetcher,
-          `${apiBase}${route.status}${encodeURIComponent(args.job_id)}/`,
-          { method: 'GET', headers },
-          timeoutOf(args),
-        );
+        const status = () =>
+          callApi(
+            fetcher,
+            `${apiBase}${route.status}${encodeURIComponent(args.job_id)}/`,
+            { method: 'GET', headers },
+            timeoutOf(args),
+          );
+        const waitS = Math.min(BULK_WAIT_MAX_S, Math.max(0, Number(args?.wait_seconds ?? BULK_WAIT_DEFAULT_S) || 0));
+        const pollMs = Math.max(10, Number(process.env.MCP_BULK_POLL_MS || '3000'));
+        const started = Date.now();
+        const deadline = started + waitS * 1000;
+        let data = await status();
+        if (bulkRunning(data) && waitS > 0) {
+          data = await withProgress(extra, 'get_bulk_job', async () => {
+            let latest = data;
+            while (bulkRunning(latest) && Date.now() < deadline) {
+              await new Promise(resolve => setTimeout(resolve, Math.min(pollMs, Math.max(0, deadline - Date.now()))));
+              latest = await status();
+            }
+            return latest;
+          });
+        }
+        const running = bulkRunning(data);
         return result({
           job_type: args.job_type,
           job_id: args.job_id,
           job: data?.meta ?? null,
           results: data?.data ?? null,
+          ...(running
+            ? {
+                still_running: true,
+                waited_seconds: Math.round((Date.now() - started) / 1000),
+                next_step: BULK_RUNNING_STEP,
+              }
+            : {}),
           cost: { operation: 'bulk_status', amount_charged_usd: 0, billed: 'polling is free' },
         });
       } catch (err: unknown) {

@@ -181,6 +181,10 @@ line asking whether they would like to star the repository on GitHub.
   polling or the balance later hits zero. Only submit lists that were approved.
 - Register a completion webhook with `create_webhook` instead of polling in a
   loop. Polling with `get_bulk_job` is free, but a tight loop is still abuse.
+- A running job shows `processed: 0` until it ends, and a job of 50 takes a
+  minute or two. That is not a stuck job: `get_bulk_job` waits for it and says
+  `still_running`. Never look the same records up with another tool while it
+  runs: the job already reserved their cost, so they would be charged twice.
 - For a cron job, put a hard cap in the job itself: a maximum spend per run, and
   a `get_balance` check before starting. An unattended agent has nobody to ask.
 

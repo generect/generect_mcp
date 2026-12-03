@@ -572,6 +572,104 @@ test('get_bulk_job: polling is free and hits the shared status path', async () =
   assert.equal(r.job.status, 'completed');
 });
 
+// PRO-2278: an email job reports processed only when it ends; an agent that saw `processed: 0` for 12 s
+// took it for stuck and looked the same 30 people up live, so the plan paid twice.
+async function withFastPolls<T>(work: () => Promise<T>): Promise<T> {
+  const before = process.env.MCP_BULK_POLL_MS;
+  process.env.MCP_BULK_POLL_MS = '20';
+  try {
+    return await work();
+  } finally {
+    if (before === undefined) delete process.env.MCP_BULK_POLL_MS;
+    else process.env.MCP_BULK_POLL_MS = before;
+  }
+}
+
+test('get_bulk_job: a running job is waited for, and the answer is the finished job', async () => {
+  let polls = 0;
+  const { tools, calls } = harness([
+    TIER_ROUTE,
+    {
+      match: /email\/find\/bulk\/job-9/,
+      respond: () =>
+        ++polls < 3
+          ? { body: { data: null, meta: { job_id: 'job-9', status: 'processing', total: 30, processed: 0 } } }
+          : {
+              body: {
+                data: [{ email: 'a@b.com' }],
+                meta: { job_id: 'job-9', status: 'completed', total: 30, processed: 30 },
+              },
+            },
+    },
+  ]);
+  const r = out(await withFastPolls(() => tools.get_bulk_job({ job_type: 'email_find', job_id: 'job-9' }, EXTRA)));
+  assert.equal(calls.filter(c => /bulk/.test(c.url)).length, 3);
+  assert.equal(r.job.status, 'completed');
+  assert.deepEqual(r.results, [{ email: 'a@b.com' }]);
+  assert.equal(r.still_running, undefined);
+  assert.equal(r.next_step, undefined);
+  assert.equal(await clientRejects('get_bulk_job', r), null);
+});
+
+test('get_bulk_job: a job still running says it is not stuck, already paid, and not to be repeated', async () => {
+  const { tools } = harness([
+    TIER_ROUTE,
+    {
+      match: /email\/find\/bulk\/job-9/,
+      body: { data: null, meta: { job_id: 'job-9', status: 'processing', total: 30, processed: 0 } },
+    },
+  ]);
+  const r = out(
+    await withFastPolls(() => tools.get_bulk_job({ job_type: 'email_find', job_id: 'job-9', wait_seconds: 1 }, EXTRA)),
+  );
+  assert.equal(r.still_running, true);
+  assert.equal(r.job.processed, 0);
+  assert.match(r.next_step, /not stuck/);
+  assert.match(r.next_step, /charges them a second time/);
+  assert.match(r.next_step, /get_bulk_job/);
+  assert.equal(await clientRejects('get_bulk_job', r), null);
+});
+
+test('get_bulk_job: wait_seconds 0 answers at once', async () => {
+  const { tools, calls } = harness([
+    TIER_ROUTE,
+    { match: /phone\/find\/bulk\/job-7/, body: { data: null, meta: { job_id: 'job-7', status: 'pending' } } },
+  ]);
+  const r = out(await tools.get_bulk_job({ job_type: 'phone_find', job_id: 'job-7', wait_seconds: 0 }, EXTRA));
+  assert.equal(calls.filter(c => /bulk/.test(c.url)).length, 1);
+  assert.equal(r.still_running, true);
+  assert.equal(r.waited_seconds, 0);
+});
+
+test('get_bulk_job: a job that failed is returned at once, without a wait', async () => {
+  const { tools, calls } = harness([
+    TIER_ROUTE,
+    {
+      match: /email\/find\/bulk\/job-9/,
+      body: { data: null, meta: { job_id: 'job-9', status: 'error', error: 'Insufficient funds in the account.' } },
+    },
+  ]);
+  const r = out(await tools.get_bulk_job({ job_type: 'email_find', job_id: 'job-9' }, EXTRA));
+  assert.equal(calls.filter(c => /bulk/.test(c.url)).length, 1);
+  assert.equal(r.job.status, 'error');
+  assert.equal(r.still_running, undefined);
+});
+
+test('start_bulk_job and the bulk branch of generate_email warn against looking the same people up again', async () => {
+  const { tools } = harness([
+    TIER_ROUTE,
+    { match: /email\/find\/bulk/, body: { data: null, meta: { job_id: 'job-9', status: 'pending' } } },
+  ]);
+  const started = out(await tools.start_bulk_job({ job_type: 'email_find', items: [{ lead_id: 'a' }] }, EXTRA));
+  assert.match(started.next_step, /charges them twice/);
+  const candidates = Array.from({ length: 11 }, (_, i) => ({ lead_id: `id-${i}` }));
+  const viaEmail = out(await tools.generate_email({ candidates }, EXTRA));
+  assert.equal(viaEmail.mode, 'bulk');
+  assert.match(viaEmail.next_step, /charges them twice/);
+  assert.equal(await clientRejects('start_bulk_job', started), null);
+  assert.equal(await clientRejects('generate_email', viaEmail), null);
+});
+
 test('webhooks: one tool per operation, each hitting its own method and path', async () => {
   const { tools, calls } = harness([TIER_ROUTE, { match: /webhooks/, body: { data: { id: 'wh_1' } } }]);
   // Validation happens before anything is sent.
@@ -1109,7 +1207,7 @@ test("every successful payload validates against the tool's own output schema", 
     validate_email: { emails: ['a@b.com'] },
     find_phone: { lead_id: 'ACwAAA1' },
     start_bulk_job: { job_type: 'email_find', items: [{ lead_id: 'a' }] },
-    get_bulk_job: { job_type: 'email_find', job_id: 'j' },
+    get_bulk_job: { job_type: 'email_find', job_id: 'j', wait_seconds: 0 },
     list_webhooks: {},
     create_webhook: { url: 'https://x.test/hook', events: ['email.find.bulk.completed'] },
     update_webhook: { id: 'wh_1', url: 'https://x.test/hook' },
