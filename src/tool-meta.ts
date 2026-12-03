@@ -96,6 +96,9 @@ const SEARCH_OUTPUT: z.ZodRawShape = {
   free_tier: z.any().optional(),
   thin_note: z.string().optional(),
   thin_unavailable: z.string().optional(),
+  // A credit plan's free full rows this week (weeklyFacts in src/tools.ts, api_parser PRO-2230).
+  weekly_search_rows: z.any().optional(),
+  weekly_note: z.string().optional(),
 };
 
 const RECORD_OUTPUT: z.ZodRawShape = {
@@ -147,6 +150,8 @@ export const TOOL_META: Record<string, ToolMeta> = {
       recent_transactions: z.any().optional(),
       usage: z.any().optional(),
       token_analytics: z.any().optional(),
+      // The credit plan in its own credits; null off a plan (api_parser PRO-2230).
+      plan_credits: z.any().optional(),
     },
   },
   get_bulk_job: {
@@ -236,6 +241,9 @@ export const TOOL_META: Record<string, ToolMeta> = {
       dropped: z.number().optional(),
       job: z.any().optional(),
       next_step: z.string().optional(),
+      // Candidates refused for want of credits or money, and the plan they ran out on (api_parser PRO-2230).
+      refused_for_funds: z.number().optional(),
+      plan_credits: z.any().optional(),
     },
   },
   validate_email: {

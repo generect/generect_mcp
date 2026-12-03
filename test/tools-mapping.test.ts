@@ -2007,3 +2007,80 @@ test('get_balance: off a plan plan_credits is null; an API before it leaves it o
   ]);
   assert.ok(!('plan_credits' in out(await old.tools.get_balance({ include_prices: false }, EXTRA))));
 });
+
+test('credit-plan payloads (PRO-2230) validate against the output schemas clients check', async () => {
+  // A client validates structuredContent with additionalProperties: false and turns a key the
+  // schema does not list into a protocol error. On 03.12 in Claude Code against the sandbox (the
+  // api_parser flag on), get_balance failed for an account on a plan and off one, and every full
+  // search on Agency 34k failed with "data must NOT have additional properties", so the agent
+  // gave up with no leads.
+  const strict = (name: string, res: any) => {
+    assert.notEqual(res?.isError, true, `${name}: ${JSON.stringify(res?.structuredContent)}`);
+    const parsed = z.strictObject(TOOL_META[name].outputSchema).safeParse(res.structuredContent);
+    assert.ok(parsed.success, `${name}: ${JSON.stringify(parsed.success ? {} : parsed.error.issues)}`);
+  };
+  const WEEK = { limit: 100000, used: 15, left: 99985, resets_at: '2026-12-07T00:00:00+00:00' };
+
+  for (const planCredits of [PLAN_CREDITS, null]) {
+    const { tools } = harness([
+      TIER_ROUTE,
+      {
+        match: /accounts\/me\//,
+        body: { data: { email: 'a@b.c', credits: { wallet_usd: 5, plan_usd: 1, plan_credits: planCredits } } },
+      },
+    ]);
+    const res = await tools.get_balance({}, EXTRA);
+    assert.ok('plan_credits' in out(res));
+    strict('get_balance', res);
+  }
+
+  const searches = harness([
+    TIER_ROUTE,
+    {
+      match: /search\/database\/companies\//,
+      body: {
+        data: { companies: [{ id: '1', name: 'X' }], results_count: 1 },
+        meta: { amount_charged: 0, weekly_search_rows: WEEK },
+      },
+    },
+    {
+      match: /search\/database\/(leads|company-leads)\//,
+      body: { data: { leads: [LEAD_ROW], results_count: 9 }, meta: { amount_charged: 0, weekly_search_rows: WEEK } },
+    },
+  ]);
+  const flat = await searches.tools.search_leads({ job_titles: ['CEO'], detail: 'full' }, EXTRA);
+  assert.deepEqual(out(flat).weekly_search_rows, WEEK);
+  strict('search_leads', flat);
+  const twoLevel = await searches.tools.search_leads(
+    { company_filters: { company_names: ['Accenture', 'Devoteam'] }, job_titles: ['CEO'], detail: 'full' },
+    EXTRA,
+  );
+  assert.deepEqual(out(twoLevel).weekly_search_rows, WEEK);
+  strict('search_leads', twoLevel);
+  const companies = await searches.tools.search_companies(
+    { industries: ['Staffing and Recruiting'], detail: 'full' },
+    EXTRA,
+  );
+  assert.deepEqual(out(companies).weekly_search_rows, WEEK);
+  strict('search_companies', companies);
+
+  const refused = harness([
+    TIER_ROUTE,
+    {
+      match: /email\/find\//,
+      status: 402,
+      body: {
+        status: 'error',
+        status_code: 402,
+        detail: "Your plan's credits are used up.",
+        error: 'extra_usage_off',
+        plan_credits: PLAN_CREDITS,
+      },
+    },
+  ]);
+  for (const args of [{ lead_id: 'ACwAAA1' }, { candidates: [{ lead_id: 'ACwAAA1' }, { lead_id: 'ACwAAA2' }] }]) {
+    const res = await refused.tools.generate_email(args, EXTRA);
+    assert.ok(out(res).refused_for_funds >= 1);
+    strict('generate_email', res);
+  }
+});
