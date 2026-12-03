@@ -45,6 +45,8 @@ const COST = z
     amount_charged_usd: z.number().nullable().optional(),
     billed: z.string().optional(),
     note: z.string().optional(),
+    // generate_email: "Probably valid" addresses delivered free (PRO-2027, on in production since 01.12).
+    not_billed_probably_valid: z.number().optional(),
   })
   .optional();
 
@@ -91,6 +93,8 @@ const SEARCH_OUTPUT: z.ZodRawShape = {
   api_returned_more_than_requested: z.number().optional(),
   note: z.string().optional(),
   spend_guard: z.any().optional(),
+  // Why nothing was sent: detail "thin" asked in realtime mode (notSent in src/tools.ts).
+  why: z.string().optional(),
   // Free thin tier (thinFacts in src/tools.ts).
   detail: z.string().optional(),
   free_tier: z.any().optional(),
@@ -225,6 +229,7 @@ export const TOOL_META: Record<string, ToolMeta> = {
       found: z.boolean().optional(),
       profile: z.any().optional(),
       // a `profiles` batch
+      total: z.number().optional(),
       resolved: z.any().optional(),
       profiles: z.array(z.any()).optional(),
     },
@@ -239,6 +244,8 @@ export const TOOL_META: Record<string, ToolMeta> = {
       mode: z.string().optional(),
       submitted: z.number().optional(),
       dropped: z.number().optional(),
+      // Why `dropped`: the bulk endpoint takes 50 candidates at most.
+      note: z.string().optional(),
       job: z.any().optional(),
       next_step: z.string().optional(),
       // Candidates refused for want of credits or money, and the plan they ran out on (api_parser PRO-2230).
@@ -269,6 +276,9 @@ export const TOOL_META: Record<string, ToolMeta> = {
       reserved_worst_case_usd: z.number().optional(),
       reservation_note: z.string().optional(),
       next_step: z.string().optional(),
+      // A job above the per-call spend ceiling is not submitted (spendCeiling in src/tools.ts).
+      status: z.string().optional(),
+      spend_guard: z.any().optional(),
     },
   },
 };
