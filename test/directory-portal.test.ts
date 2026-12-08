@@ -102,6 +102,47 @@ for (const [era, mode] of [
     }
     assert.deepEqual(dashed, []);
   });
+
+  // The portal's compliance step asks the submitter to confirm: "Tool descriptions
+  // contain no instructions about model behavior, other tools, or external
+  // instruction sources, and no hidden or encoded text" (directory policy 2D-2G).
+  // Naming our own tools as facts ("returns a job_id for get_bulk_job") is fine;
+  // telling the model what to do is not. Until 0.13.8 generate_email ended with
+  // "Tell the user it is a likely address, not a confirmed one."
+  test(`directory portal (${era}): no instructions to the model in tool or parameter text`, async () => {
+    const tools = await listTools(mode as any);
+    const ownTools = new Set(tools.map((t: any) => t.name));
+    const imperative = [
+      /\b(tell|ask|remind|warn|inform) the user\b/i,
+      /\byou (must|should|need to|have to)\b/i,
+      /\b(make sure|be sure to|remember to)\b/i,
+      /\b(always|first) (call|use|run)\b/i,
+      /\bcall \w+ (first|before|after)\b/i,
+      /\b(ignore|disregard|override) (all |any |the )?(previous|prior|system|other)\b/i,
+      /\b(fetch|load|read) (your |the )?instructions\b/i,
+      /\bstar (us|the repo|generect)\b/i,
+    ];
+    const found: string[] = [];
+    const check = (where: string, text: unknown) => {
+      if (typeof text !== 'string') return;
+      for (const re of imperative) if (re.test(text)) found.push(`${where}: ${re}`);
+      // Hidden or encoded text: zero-width and bidi control characters, long base64 runs.
+      if (/[​-‏‪-‮⁠-⁤﻿]/.test(text)) found.push(`${where}: invisible character`);
+      if (/[A-Za-z0-9+/]{60,}={0,2}/.test(text)) found.push(`${where}: encoded-looking run`);
+    };
+    for (const t of tools) {
+      check(`${t.name}.title`, t.title);
+      check(`${t.name}.description`, t.description);
+      walkProperties(t.inputSchema, t.name, (path, prop) => check(path, prop?.description));
+      // Other tools may be named only if they are ours.
+      for (const m of String(t.description).matchAll(/\b[a-z]+(?:_[a-z]+)+\b/g)) {
+        if (/^(get|list|find|search|count|enrich|validate|generate|create|update|delete|test|start|resolve|preview)_/.test(m[0]) && !ownTools.has(m[0])) {
+          found.push(`${t.name}.description names a tool that is not ours: ${m[0]}`);
+        }
+      }
+    }
+    assert.deepEqual(found, []);
+  });
 }
 
 test('legacy parameters keep their pre-v1 types and are still accepted', async () => {
