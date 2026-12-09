@@ -57,18 +57,19 @@ export interface JwksResponse {
   }>;
 }
 
+// A JWKS is public, so it may only carry public keys. Production signs access
+// tokens with a shared HS256 secret: there is no public half, and the only thing
+// we could publish is a `{"kty":"oct"}` stub with no key material. That stub
+// helped no client (access tokens are opaque to MCP clients; only this server
+// verifies them) and it is the first thing an OAuth reviewer of a catalog flags
+// (C2, Claude directory review, 2026-12). Symmetric keys therefore never appear
+// here; the asymmetric dev fallback still publishes its public key.
+export function publishableJwks(jwk: Record<string, unknown> | null | undefined): JwksResponse {
+  if (!jwk || jwk.kty === 'oct' || 'd' in jwk || 'k' in jwk) return { keys: [] };
+  return { keys: [{ ...(jwk as JwksResponse['keys'][number]), use: 'sig' }] };
+}
+
 export async function handleJwks(req: Request, res: Response): Promise<void> {
   const { getPublicKeyJwk } = await import('./jwt.js');
-  const jwk = await getPublicKeyJwk();
-
-  const jwks: JwksResponse = {
-    keys: [
-      {
-        ...jwk,
-        use: 'sig',
-      },
-    ],
-  };
-
-  res.json(jwks);
+  res.json(publishableJwks(await getPublicKeyJwk()));
 }
