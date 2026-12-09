@@ -6,7 +6,25 @@ name: Publish to MCP Registry
 # slower. Every release bumps package.json and server.json together
 # (check-version), so "npm publish finished" is the release signal for both.
 on:
-  workflow_dispatch: # Manual trigger
+  workflow_dispatch:
+    inputs:
+      versions:
+        description: 'Existing registry versions to update (space-separated); leave empty to publish server.json'
+        required: false
+        type: string
+      status:
+        description: 'Status for the supplied versions'
+        required: false
+        default: deprecated
+        type: choice
+        options:
+          - deprecated
+          - active
+          - deleted
+      message:
+        description: 'Reason shown by the registry'
+        required: false
+        type: string
   workflow_run:
     workflows: ['Publish to npm']
     types: [completed]
@@ -16,7 +34,7 @@ permissions:
 
 jobs:
   publish:
-    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+    if: (github.event_name == 'workflow_dispatch' && inputs.versions == '') || github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
@@ -122,3 +140,68 @@ jobs:
           done
           echo "::error::The registry does not serve $NAME $VERSION after publishing it."
           exit 1
+
+
+  update-status:
+    if: github.event_name == 'workflow_dispatch' && inputs.versions != ''
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Validate status request
+        env:
+          VERSIONS: ${{ inputs.versions }}
+          TARGET_STATUS: ${{ inputs.status }}
+        run: |
+          [[ "$VERSIONS" =~ ^[0-9A-Za-z.+-]+(\ [0-9A-Za-z.+-]+)*$ ]] || {
+            echo "::error::Versions must be space-separated registry version identifiers."
+            exit 1
+          }
+          case "$TARGET_STATUS" in
+            active|deprecated|deleted) ;;
+            *) echo "::error::Unsupported status: $TARGET_STATUS"; exit 1 ;;
+          esac
+
+      - name: Download MCP Publisher
+        env:
+          PUBLISHER_VERSION: v1.8.23
+        run: |
+          curl -fsSL "https://github.com/modelcontextprotocol/registry/releases/download/${PUBLISHER_VERSION}/mcp-publisher_linux_amd64.tar.gz" | tar xz
+          chmod +x mcp-publisher
+          ./mcp-publisher --version
+
+      - name: Authenticate against the generect.com domain
+        env:
+          KEY: ${{ secrets.MCP_REGISTRY_PRIVATE_KEY }}
+        run: |
+          [ -n "$KEY" ] || { echo "::error::Secret MCP_REGISTRY_PRIVATE_KEY is not set."; exit 1; }
+          ./mcp-publisher login dns --domain generect.com --private-key "$KEY"
+
+      - name: Update registry status
+        env:
+          VERSIONS: ${{ inputs.versions }}
+          TARGET_STATUS: ${{ inputs.status }}
+          STATUS_MESSAGE: ${{ inputs.message }}
+        run: |
+          NAME=$(node -p "require('./server.json').name")
+          for VERSION in $VERSIONS; do
+            ./mcp-publisher status --status "$TARGET_STATUS" --message "$STATUS_MESSAGE" "$NAME" "$VERSION"
+          done
+
+      - name: Verify registry statuses
+        env:
+          VERSIONS: ${{ inputs.versions }}
+          TARGET_STATUS: ${{ inputs.status }}
+        run: |
+          NAME=$(node -p "require('./server.json').name")
+          ENC=$(node -p "encodeURIComponent('$NAME')")
+          for VERSION in $VERSIONS; do
+            GOT=$(curl -fsS --retry 5 --retry-delay 3 \
+              "https://registry.modelcontextprotocol.io/v0.1/servers/$ENC/versions/$VERSION" \
+              | jq -r '._meta["io.modelcontextprotocol.registry/official"].status')
+            [ "$GOT" = "$TARGET_STATUS" ] || {
+              echo "::error::$NAME $VERSION has status $GOT, expected $TARGET_STATUS"
+              exit 1
+            }
+          done
