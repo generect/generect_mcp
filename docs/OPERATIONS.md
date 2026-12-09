@@ -79,7 +79,7 @@ Example for `mcp-remote`:
 |----------|-------------|
 | `/.well-known/oauth-protected-resource` | Protected Resource Metadata (RFC 9728) |
 | `/.well-known/oauth-authorization-server` | Authorization Server Metadata (RFC 8414) |
-| `/.well-known/jwks.json` | JSON Web Key Set for token verification |
+| `/.well-known/jwks.json` | Public keys only: empty in production (access tokens are HS256 with a shared secret, verified only by this server); the RSA public key in the dev fallback |
 | `/oauth/authorize` | Authorization endpoint (login + consent) |
 | `/oauth/token` | Token endpoint |
 | `/oauth/register` | Dynamic Client Registration (RFC 7591) |
