@@ -10,6 +10,7 @@ interface PackageLock {
   packages?: Record<string, LockedPackage>;
 }
 
+// GHSA-ghv9-86vm-4v8m affects cross-spawn >=7.0.0 <7.1.0.
 const minimumSafeCrossSpawn = [7, 1, 0] as const;
 
 function numericVersion(version: string): number[] {
@@ -28,7 +29,7 @@ function isAtLeast(version: string, minimum: readonly number[]): boolean {
   return true;
 }
 
-test('package lock contains only patched cross-spawn releases', async () => {
+test('package lock contains only cross-spawn releases patched for GHSA-ghv9-86vm-4v8m', async () => {
   const lock = JSON.parse(await readFile(new URL('../package-lock.json', import.meta.url), 'utf8')) as PackageLock;
   const versions = Object.entries(lock.packages ?? {})
     .filter(([path]) => path.endsWith('/node_modules/cross-spawn') || path === 'node_modules/cross-spawn')
