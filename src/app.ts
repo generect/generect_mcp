@@ -7,6 +7,7 @@ import { createMcpHandler, isInitializeRequest, isLegacyRequest } from '@modelco
 import { createMcpServer as createMcpServerFor } from './mcp-server.js';
 import { toAuthHeader } from './auth/credential.js';
 import { VERSION } from './version.js';
+import type { Analytics } from './analytics.js';
 import { GOOGLE_VERIFICATION_PATH, handleGoogleVerification } from './google-verification.js';
 import {
   handleProtectedResourceMetadata,
@@ -17,7 +18,7 @@ import {
   AuthenticatedRequest,
 } from './auth/index.js';
 
-const apiBase = process.env.GENERECT_API_BASE || 'https://api.generect.com';
+export const apiBase = process.env.GENERECT_API_BASE || 'https://api.generect.com';
 const rawApiKey = process.env.GENERECT_API_KEY || '';
 const apiKey = toAuthHeader(rawApiKey);
 
@@ -28,12 +29,17 @@ process.on('unhandledRejection', reason => {
   console.error(JSON.stringify({ ts: new Date().toISOString(), event: 'unhandled_rejection', error: String(reason) }));
 });
 
+export interface AppOptions {
+  /** Usage analytics (src/analytics.ts); every MCP server instance is instrumented with it. */
+  analytics?: Analytics | null;
+}
+
 /**
  * The whole HTTP surface: OAuth, discovery metadata and /mcp for both protocol
  * eras. A function so tests can run the real routes against a fake Generect API
  * (`fetcher`); production calls it once from start().
  */
-export function createApp(fetcher: typeof fetch = fetch): express.Express {
+export function createApp(fetcher: typeof fetch = fetch, options: AppOptions = {}): express.Express {
   const app = express();
   // Trust the loopback reverse proxy (nginx) so req.ip reflects the real client
   // address from X-Forwarded-For for per-IP rate limiting. Only loopback is
@@ -161,7 +167,9 @@ export function createApp(fetcher: typeof fetch = fetch): express.Express {
   const transports = new Map<string, NodeStreamableHTTPServerTransport>();
 
   function createMcpServer() {
-    return createMcpServerFor(fetcher, apiBase, apiKey);
+    const server = createMcpServerFor(fetcher, apiBase, apiKey);
+    options.analytics?.instrument(server);
+    return server;
   }
 
   // Protocol revision 2026-07-28 is stateless: no initialize, no Mcp-Session-Id,

@@ -1,5 +1,6 @@
 import 'dotenv/config';
-import { createApp } from './app.js';
+import { createApp, apiBase } from './app.js';
+import { loadAnalytics } from './analytics.js';
 import { VERSION } from './version.js';
 import { getPublicKeyJwk, assertEncryptionKeyConfigured } from './auth/index.js';
 
@@ -14,7 +15,18 @@ async function start() {
   await getPublicKeyJwk();
   assertEncryptionKeyConfigured();
 
-  const app = createApp();
+  // Usage analytics stays off unless MCP_POSTHOG_TOKEN is set (src/analytics.ts).
+  const analytics = await loadAnalytics({ fetcher: fetch, apiBase });
+  if (analytics) {
+    // Send queued events before pm2 stops or reloads the process.
+    for (const signal of ['SIGINT', 'SIGTERM'] as const) {
+      process.once(signal, () => {
+        void analytics.shutdown().finally(() => process.exit(0));
+      });
+    }
+  }
+
+  const app = createApp(fetch, { analytics });
   app.listen(port, () => {
     console.log(`MCP HTTP server listening on port ${port} (v${VERSION})`);
     console.log(`MCP endpoint: http://localhost:${port}/mcp`);

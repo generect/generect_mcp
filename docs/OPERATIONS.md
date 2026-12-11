@@ -237,6 +237,31 @@ pm2 logs generect-mcp --err                          # errors only
 grep tool_call ~/.pm2/logs/generect-mcp-out.log      # only LLM tool inputs
 ```
 
+## Usage analytics (PostHog)
+
+The hosted server can send usage analytics to PostHog MCP Analytics (`@posthog/mcp`): which tools agents call, from which client, how often each fails and how long it takes, per account. It is **off unless `MCP_POSTHOG_TOKEN` is set**, and only the HTTP server (`dist/http.js`) loads it. The stdio server and the npm package never do: `@posthog/mcp` and `posthog-node` are optional peer dependencies, installed by `npm ci` in a checkout (the production deploy) and never for people who install the npm package.
+
+| Var | Effect |
+|-----|--------|
+| `MCP_POSTHOG_TOKEN` | A PostHog **project** token (`phc_…`). Anything else, such as a personal API key (`phx_…`), is refused and analytics stays off. |
+| `MCP_POSTHOG_HOST` | Ingestion host. Default `https://eu.i.posthog.com` (EU Cloud). |
+
+Production: add `MCP_POSTHOG_TOKEN=<project token>` to `.env` in the checkout on the host. `dotenv` reads it when the process starts, so the next deploy or `pm2 reload generect-mcp` picks it up. The SDK needs **Node ≥ 22.22**. On an older Node the server runs exactly as before. Each start logs one line saying whether analytics is on, and if it is off, why:
+
+```bash
+grep '"event":"analytics"' ~/.pm2/logs/generect-mcp-error.log | tail -1
+# {"event":"analytics","status":"off","reason":"Node 20.20.0 is older than 22.22.0, which @posthog/mcp needs",...}
+```
+
+What is sent and what is not (`src/analytics.ts`, pinned by `test/analytics.test.ts`):
+
+- **The tool surface does not change.** The SDK's optional arguments `context`, `llm_model` and `conversation_id`, plus the `get_more_tools` and `send_feedback` tools, are all off. `tools/list` and every tool result are byte-for-byte the same with analytics on or off. The Claude and ChatGPT directories accept only parameters a tool needs, and Anthropic's policy forbids collecting conversation data "even for logging purposes".
+- **No tool results.** Results carry the names, emails and phones of the people a customer looks up.
+- **Arguments go out only through a per-tool allow-list (`PARAMS_KEPT`).** That means audience filters such as job titles, seniorities, industries, locations and headcounts, plus paging and spend caps. Never sent: names, emails, profile and Sales Navigator links, lead ids, company names, domains and links, webhook URLs and secrets, the rows of a bulk job, and the request's `_meta`. A tool that is not on the list sends no arguments. A new tool must be added there, or the test fails.
+- **Error text is kept only for search, count and account tools.** Any argument value that was not kept, and any email address, is cut out of it first. Other tools send the fact of an error without its text, and no `$exception` events are sent.
+- **Intent is built on our side** from the tool and its kept filters, for example `size an audience of people; job titles: CTO`. The agent is never asked for it.
+- **Who made a call:** the account's email, read once per API key from `/api/v1/accounts/me/` and cached for 6 h. This call is free and excluded from the C2 MCP metric. No person profiles are created (`process_person_profile: false`), so MCP use does not add to the project's sign-up counts. Calls from `@generect.com` and `@assoonas.ai` carry `is_internal: true`.
+
 ## Deployment
 
 ### Production (PM2)
