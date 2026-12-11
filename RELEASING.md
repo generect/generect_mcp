@@ -11,7 +11,7 @@ served 0.1.2. Outside reviewers were judging a year-old build.
 | Surface | What users get from it | How it updates |
 |---------|------------------------|----------------|
 | `https://mcp.generect.com/mcp` | Remote MCP (Claude, ChatGPT, Agent Builder, Cursor) | `deploy-prod.yml` after a green `ci` on `main` (SSH forced command → `deploy/remote-deploy.sh`; gated on repo variable `MCP_DEPLOY_ENABLED`) |
-| npm `generect-ultimate-mcp` | `npx generect-ultimate-mcp@latest` — the local install in our docs | `publish-npm.yml` on every version bump merged to `main` (needs `NPM_TOKEN`) |
+| npm `generect-ultimate-mcp` | `npx generect-ultimate-mcp@latest` — the local install in our docs | `publish-npm.yml` on every version bump merged to `main` (npm Trusted Publishing; `NPM_TOKEN` only while npm still accepts it) |
 | GitHub Release `v<version>` | Changelog; what directories and humans read as "latest" | `publish-npm.yml` tags and releases the same bump |
 | MCP Registry `com.generect/generect-mcp` | Clients that resolve servers by registry id; lists the remote and the npm package | `publish-mcp.yml` after `publish-npm.yml` succeeds (needs `MCP_REGISTRY_PRIVATE_KEY`); the registry checks `mcpName` in the published npm version |
 | Directories (Glama, PulseMCP, mcp.so, …) | Discovery | Mirror npm / the registry on their own schedule — fix those, not each directory. Glama showed v0.1.0 (= npm) on 2026-09-23 |
@@ -42,8 +42,16 @@ served 0.1.2. Outside reviewers were judging a year-old build.
   `mcp_user@65.21.69.164: Permission denied (publickey)`: the CI key is not in
   `mcp_user`'s `authorized_keys` yet. Run `deploy/bootstrap-chronos.sh` as root (header
   has the two commands), then set the repo variable `MCP_DEPLOY_ENABLED=true`.
-- **`NPM_TOKEN`** — the npm package is owned by a single personal account. Move it
-  to an org-owned account, then store an automation token as a repo secret.
+- **npm Trusted Publishing** — npm write tokens live at most 90 days (since
+  Oct 2025) and npm ends publishing with granular tokens in January 2027, so
+  `publish-npm.yml` asks GitHub for an OIDC token instead. Once, as an owner of
+  the package: npmjs.com → `generect-ultimate-mcp` → Settings → Trusted
+  publishing → GitHub Actions: `generect` / `generect_mcp` / `publish-npm.yml`,
+  no environment, tick «npm publish» (a new publisher allows only `npm stage
+  publish` by default). npm drops a publisher that has not published within 2
+  days, so save it just before merging a version bump. Until then the job falls
+  back to `NPM_TOKEN` while npm accepts it. The package is still owned by a
+  single personal account; moving it to an org-owned account is still open.
 - **`MCP_REGISTRY_PRIVATE_KEY`** — the `com.generect/*` namespace is owned by the
   domain, and GitHub OIDC can only vouch for `io.github.generect/*`. Generate an
   ed25519 key, publish the public half as a TXT record **on the apex domain
