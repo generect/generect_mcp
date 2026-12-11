@@ -243,6 +243,24 @@ test('analytics: one /accounts/me/ lookup per key, cached, misses remembered bri
   assert.equal(calls.length, 4, 'a found email is reused for ttlMs only');
 });
 
+test('analytics: an OAuth grant is cached by its sub, across refreshed tokens, with no secret hashed', async () => {
+  const jwt = await import('../src/auth/jwt.ts');
+  const seen: string[] = [];
+  const api = (async (_url: string, init: any) => {
+    seen.push(new Headers(init.headers).get('authorization')!);
+    return new Response(JSON.stringify({ data: { email: 'grant@customer.test' } }), { status: 200 });
+  }) as unknown as typeof fetch;
+  const identify = createIdentityResolver(api, 'https://api.example.test');
+
+  const first = await jwt.generateAccessToken('grant-api-key', 'grant-1', 'client-1');
+  const refreshed = await jwt.generateAccessToken('grant-api-key', 'grant-1', 'client-1');
+  assert.notEqual(first, refreshed);
+  assert.deepEqual(await identify({}, extraWith(`Bearer ${first}`)), { distinctId: 'grant@customer.test' });
+  assert.deepEqual(await identify({}, extraWith(`Bearer ${refreshed}`)), { distinctId: 'grant@customer.test' });
+  assert.deepEqual(seen, ['Token grant-api-key'], 'one lookup per grant, with the API key inside the token');
+  assert.equal(await identify({}, extraWith('Bearer a.b.c')), null, 'an unverifiable token has no identity');
+});
+
 // ---------------------------------------------------------------------------
 // End to end: real SDK, real app, local capture endpoint
 // ---------------------------------------------------------------------------

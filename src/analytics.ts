@@ -38,7 +38,7 @@
 // production `npm ci`, never for npm users), the server starts as before and logs
 // why analytics is off.
 
-import { createHash } from 'node:crypto';
+import { createHmac, randomBytes } from 'node:crypto';
 import type { McpServer } from '@modelcontextprotocol/server';
 import { requestHeader } from './context.js';
 import { parseAuthHeader } from './auth/parse.js';
@@ -361,15 +361,30 @@ export function nodeSupports(version: string = process.versions.node): boolean {
   return patch >= wantPatch;
 }
 
-/** The bare API key behind a request, from either an API key or our OAuth access token. */
-async function apiKeyOf(extra: unknown): Promise<string | null> {
+// Cache keys of API keys are HMACs under a secret that lives only in this process,
+// so the cache holds neither a key nor a digest anyone else could recompute.
+const CACHE_PEPPER = randomBytes(32);
+const fingerprint = (apiKey: string) => createHmac('sha256', CACHE_PEPPER).update(apiKey).digest('hex');
+
+/**
+ * The API key behind a request, and the key its identity is cached under. An OAuth
+ * access token is cached by its grant: `sub` is a random id minted per grant and
+ * kept across refreshes, always with the same API key, so no secret is processed.
+ * A bare API key is cached by its fingerprint.
+ */
+async function credentialOf(extra: unknown): Promise<{ apiKey: string; cacheKey: string } | null> {
   const parsed = parseAuthHeader(requestHeader(extra, 'authorization'));
   if (!parsed) return null;
-  if (parsed.kind === 'token') return toApiKey(parsed.apiKey) || null;
+  if (parsed.kind === 'token') {
+    const apiKey = toApiKey(parsed.apiKey);
+    return apiKey ? { apiKey, cacheKey: `key:${fingerprint(apiKey)}` } : null;
+  }
   const payload = await verifyAccessToken(parsed.jwt);
   if (!payload) return null;
   try {
-    return toApiKey(extractApiToken(payload)) || null;
+    const apiKey = toApiKey(extractApiToken(payload));
+    if (!apiKey) return null;
+    return { apiKey, cacheKey: payload.sub ? `grant:${payload.sub}` : `key:${fingerprint(apiKey)}` };
   } catch {
     return null;
   }
@@ -388,7 +403,7 @@ export interface IdentityOptions {
 
 /**
  * Maps a request to `{ distinctId: <account email> }`. One /accounts/me/ call per
- * API key per `ttlMs`, keyed by a hash of the key (the key itself is never stored).
+ * credential per `ttlMs` (see credentialOf; the key itself is never stored).
  */
 export function createIdentityResolver(fetcher: Fetcher, apiBase: string, options: IdentityOptions = {}) {
   const ttlMs = options.ttlMs ?? 6 * 60 * 60 * 1000;
@@ -424,15 +439,15 @@ export function createIdentityResolver(fetcher: Fetcher, apiBase: string, option
   }
 
   return async function identify(_request: unknown, extra?: unknown): Promise<{ distinctId: string } | null> {
-    const apiKey = await apiKeyOf(extra);
-    if (!apiKey) return null;
-    const hash = createHash('sha256').update(apiKey).digest('hex');
+    const credential = await credentialOf(extra);
+    if (!credential) return null;
+    const hash = credential.cacheKey;
     const hit = cache.get(hash);
     if (hit && hit.until > now()) return hit.email ? { distinctId: hit.email } : null;
 
     let inflight = pending.get(hash);
     if (!inflight) {
-      inflight = lookup(apiKey).finally(() => pending.delete(hash));
+      inflight = lookup(credential.apiKey).finally(() => pending.delete(hash));
       pending.set(hash, inflight);
     }
     const email = await inflight;
