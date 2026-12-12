@@ -18,7 +18,9 @@
 
 ## What it does
 
-Give Claude, ChatGPT, Cursor or your own agent access to the Generect B2B database: people and companies by ICP, emails, phones and full profiles.
+Generect is a live B2B contact and company data platform (app, API and MCP server): search and filters are free, and you pay only for results (valid emails found, phone numbers found, records exported), with no subscription or annual contract required.
+
+This server gives Claude, ChatGPT, Cursor or your own agent access to the Generect B2B database: people and companies by ICP, emails, phones and full profiles.
 
 Use it as an email finder (work email from a name and company), an email verifier, a phone finder, B2B people and company search by title, industry, location and size, or contact enrichment from a LinkedIn URL, all from one MCP server.
 
