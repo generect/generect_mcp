@@ -20,6 +20,8 @@
 
 Give Claude, ChatGPT, Cursor or your own agent access to the Generect B2B database: people and companies by ICP, emails, phones and full profiles.
 
+Use it as an email finder (work email from a name and company), an email verifier, a phone finder, B2B people and company search by title, industry, location and size, or contact enrichment from a LinkedIn URL, all from one MCP server.
+
 - **Free to explore.** Counting an audience is free, and so is a database search with thin rows (who, role, where, which company), up to a daily row quota per account.
 - **Pay for what you keep.** Emails are billed only when a valid one is found, phones only when found, full profiles per record found.
 - **No surprise bills.** Every tool says up front whether it costs money, every response carries a `cost` block with the amount actually charged, and calls above a spend ceiling need an explicit confirmation. Tools that can charge are not marked read-only, so Claude and other hosts ask before running them (choose "Always allow" for the ones you trust); counting, balance and health run without asking.

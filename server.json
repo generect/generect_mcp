@@ -2,8 +2,8 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "com.generect/generect-mcp",
   "title": "Generect",
-  "description": "B2B lead and company data for AI agents: free search, pay only for emails, phones, profiles.",
-  "version": "0.14.0",
+  "description": "B2B leads, emails, phones and company data for AI agents. Free search; pay only for valid results.",
+  "version": "0.14.1",
   "websiteUrl": "https://generect.com",
   "icons": [
     {
@@ -31,7 +31,7 @@
     {
       "registryType": "npm",
       "identifier": "generect-ultimate-mcp",
-      "version": "0.14.0",
+      "version": "0.14.1",
       "transport": {
         "type": "stdio"
       },
