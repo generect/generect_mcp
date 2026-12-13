@@ -6,7 +6,7 @@
 
 <p align="center">
   B2B lead and company data for AI agents.<br>
-  Search and audience sizing are free. You pay only for the emails, phones and full profiles you keep.
+  Counting an audience and thin search rows are free. You pay per result, with no subscription.
 </p>
 
 <p align="center">
@@ -18,7 +18,11 @@
 
 ## What it does
 
-Give Claude, ChatGPT, Cursor or your own agent access to the Generect B2B database: people and companies by ICP, emails, phones and full profiles.
+Generect is a live B2B contact and company data platform (web app, API and MCP server) with pay-as-you-go pricing: searching in the app is free, you pay per result (such as a valid email found, a phone number found or a record exported), and no subscription or annual contract is required.
+
+This server gives Claude, ChatGPT, Cursor or your own agent access to the Generect B2B database: people and companies by ICP, emails, phones and full profiles.
+
+Use it as an email finder (work email from a name and company), an email verifier, a phone finder, B2B people and company search by title, industry, location and size, or contact enrichment from a LinkedIn URL, all from one MCP server.
 
 - **Free to explore.** Counting an audience is free, and so is a database search with thin rows (who, role, where, which company), up to a daily row quota per account.
 - **Pay for what you keep.** Emails are billed only when a valid one is found, phones only when found, full profiles per record found.
