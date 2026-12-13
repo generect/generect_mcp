@@ -204,13 +204,13 @@ test('analytics: SDK trouble reaches the log as a warning, its per-call chatter 
 // An SDK upgrade that adds a message in new wording fails here instead of being dropped unseen.
 const SDK_SRC = path.join(process.cwd(), 'node_modules', '@posthog', 'mcp', 'src');
 const SDK_CHATTER = [
-  'Agent feedback reported', // collectFeedback is off
-  'Captured', // one line per event
-  'instrument() - Server already instrumented',
-  'Missing tool reported', // reportMissing is off
-  'resultProperties returned a promise', // resultProperties is not used
-  'Successfully set up listener', // one line per session
-  'Tool ', // "Tool x already processed / already wrapped, skipping"
+  /^Agent feedback reported/, // collectFeedback is off
+  /^Captured (PostHog )?event /, // one line per event
+  /^instrument\(\) - Server already instrumented, skipping/,
+  /^Missing tool reported:/, // reportMissing is off
+  /^resultProperties returned a promise/, // resultProperties is not used
+  /^Successfully set up listener for new tool registrations/, // one line per session
+  /^Tool \$\{[^}]+\} (already processed|callback already wrapped), skipping/,
 ];
 test('analytics: every @posthog/mcp logger message is either a kept warning or known chatter', { skip: !fs.existsSync(SDK_SRC) && '@posthog/mcp source not installed' }, () => {
   const files: string[] = [];
@@ -224,13 +224,16 @@ test('analytics: every @posthog/mcp logger message is either a kept warning or k
   walk(SDK_SRC);
   const messages = new Set<string>();
   for (const f of files) {
-    for (const m of fs.readFileSync(f, 'utf8').matchAll(/logger\(\s*[`'"]([^`'"]{0,160})/g)) messages.add(m[1]);
+    const src = fs.readFileSync(f, 'utf8');
+    // logger('...') written literally, and messages built in a variable first (`const message = ...`).
+    for (const m of src.matchAll(/logger\(\s*[`'"]([^`'"]{0,160})/g)) messages.add(m[1]);
+    for (const m of src.matchAll(/const message =\s*[`'"]([^`'"]{0,160})/g)) messages.add(m[1]);
   }
   assert.ok(messages.size >= 20, `found only ${messages.size} SDK logger messages; did the SDK layout change?`);
   for (const message of messages) {
     const kept: unknown[] = [];
     sdkLogger(entry => kept.push(entry))(message);
-    assert.ok(kept.length === 1 || SDK_CHATTER.some(prefix => message.startsWith(prefix)), `unclassified @posthog/mcp message: ${message}`);
+    assert.ok(kept.length === 1 || SDK_CHATTER.some(re => re.test(message)), `unclassified @posthog/mcp message: ${message}`);
   }
 });
 
