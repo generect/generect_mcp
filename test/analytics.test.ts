@@ -18,6 +18,7 @@ import {
   nodeSupports,
   loadAnalytics,
   createIdentityResolver,
+  sdkLogger,
 } from '../src/analytics.ts';
 
 // Usage analytics (src/analytics.ts). The unit tests run everywhere; the end-to-end
@@ -165,6 +166,34 @@ test('analytics: error text loses every argument value that was not kept, and em
   );
   assert.equal(scrubText('x Quaxley Corp', JSON.stringify(original), kept), 'x [redacted]');
   assert.equal(scrubText('limit 25 is too high', { limit: 25 }, { limit: 25 }), 'limit 25 is too high');
+});
+
+test('analytics: SDK trouble reaches the log as a warning, its per-call chatter does not', () => {
+  const logs: Record<string, unknown>[] = [];
+  const quiet = sdkLogger(entry => logs.push(entry));
+  // Messages as @posthog/mcp 1.15 writes them.
+  const chatter = [
+    'Captured PostHog event evt_01 | mcp:tools/list | 470 ms | identified',
+    'Captured event "$mcp_tool_call" for session s1',
+    'Successfully set up listener for new tool registrations',
+    'Tool search_leads already processed, skipping re-wrap',
+    'instrument() - Server already instrumented, skipping initialization',
+  ];
+  const trouble = [
+    'Warning: PostHog MCP analytics failed to publish tool event - TypeError: x',
+    'WARN: Tool "search_leads" already has \'context\' parameter. Skipping context injection.',
+    'Failed to flush PostHog events: Error: socket hang up',
+    'Failed to capture PostHog event evt_02: RangeError: too big',
+    'intentFallback callback error: boom',
+  ];
+  for (const m of [...chatter, ...trouble]) quiet(m);
+  assert.deepEqual(logs, trouble.map(message => ({ status: 'warning', message })));
+
+  const all: Record<string, unknown>[] = [];
+  const debug = sdkLogger(entry => all.push(entry), true);
+  for (const m of [...chatter, ...trouble]) debug(m);
+  assert.equal(all.length, chatter.length + trouble.length);
+  assert.ok(all.every(e => e.status === 'debug'));
 });
 
 test('analytics: stays off, and says why, without a project token, on an old Node or without the SDK', async () => {
