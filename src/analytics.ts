@@ -478,12 +478,12 @@ export interface LoadOptions {
 }
 
 // @posthog/mcp hands every message to one logger: its real trouble ("Warning: ...", "WARN: ...",
-// "Failed to ...", anything with "error" or "threw") and routine chatter ("Captured PostHog event ..." on every
+// "Failed to ...", anything with "error", "threw" or "compatibility") and routine chatter ("Captured PostHog event ..." on every
 // call, "Successfully set up listener ..." on every session, "already processed, skipping"). The
 // chatter came to ~30% of the lines in the pm2 log within minutes of turning analytics on (13.12.2026).
-// Keep the trouble as warnings; the rest only with MCP_ANALYTICS_DEBUG=1. Checked against every
-// logger message in @posthog/mcp 1.15.0: the dropped ones are chatter or belong to features turned off here.
-const SDK_TROUBLE = /^(warning|warn)\b|^failed\b|\b(error|threw)\b/i;
+// Keep the trouble as warnings; the rest only with MCP_ANALYTICS_DEBUG=1. Checked against all 58
+// logger messages of @posthog/mcp 1.15.0, and a test re-checks the installed SDK on every run.
+const SDK_TROUBLE = /^(warning|warn)\b|^failed\b|\b(error|threw|compatibility)\b/i;
 
 function isOn(value: string | undefined): boolean {
   return /^(1|true|yes|on)$/i.test((value ?? '').trim());
