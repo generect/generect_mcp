@@ -185,6 +185,7 @@ test('analytics: SDK trouble reaches the log as a warning, its per-call chatter 
     'Failed to flush PostHog events: Error: socket hang up',
     'Failed to capture PostHog event evt_02: RangeError: too big',
     'intentFallback callback error: boom',
+    'beforeSend threw for event $mcp_tool_call; dropping it: TypeError: x',
   ];
   for (const m of [...chatter, ...trouble]) quiet(m);
   assert.deepEqual(logs, trouble.map(message => ({ status: 'warning', message })));
