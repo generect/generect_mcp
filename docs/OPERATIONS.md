@@ -245,6 +245,7 @@ The hosted server can send usage analytics to PostHog MCP Analytics (`@posthog/m
 |-----|--------|
 | `MCP_POSTHOG_TOKEN` | A PostHog **project** token (`phc_…`). Anything else, such as a personal API key (`phx_…`), is refused and analytics stays off. |
 | `MCP_POSTHOG_HOST` | Ingestion host. Default `https://eu.i.posthog.com` (EU Cloud). |
+| `MCP_ANALYTICS_DEBUG` | `1` writes every message of `@posthog/mcp` to the log (`"status":"debug"`). Without it only the SDK's warnings and failures are logged; its per-call lines ("Captured PostHog event …", "Successfully set up listener …") are dropped. |
 
 Production: add `MCP_POSTHOG_TOKEN=<project token>` to `.env` in the checkout on the host. `dotenv` reads it when the process starts, so the next deploy or `pm2 reload generect-mcp` picks it up. The SDK needs **Node ≥ 22.22**. On an older Node the server runs exactly as before. Each start logs one line saying whether analytics is on, and if it is off, why:
 

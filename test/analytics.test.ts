@@ -2,6 +2,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import zlib from 'node:zlib';
+import fs from 'node:fs';
+import path from 'node:path';
 import type { AddressInfo } from 'node:net';
 import type { Server } from 'node:http';
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
@@ -18,6 +20,7 @@ import {
   nodeSupports,
   loadAnalytics,
   createIdentityResolver,
+  sdkLogger,
 } from '../src/analytics.ts';
 
 // Usage analytics (src/analytics.ts). The unit tests run everywhere; the end-to-end
@@ -165,6 +168,73 @@ test('analytics: error text loses every argument value that was not kept, and em
   );
   assert.equal(scrubText('x Quaxley Corp', JSON.stringify(original), kept), 'x [redacted]');
   assert.equal(scrubText('limit 25 is too high', { limit: 25 }, { limit: 25 }), 'limit 25 is too high');
+});
+
+test('analytics: SDK trouble reaches the log as a warning, its per-call chatter does not', () => {
+  const logs: Record<string, unknown>[] = [];
+  const quiet = sdkLogger(entry => logs.push(entry));
+  // Messages as @posthog/mcp 1.15 writes them.
+  const chatter = [
+    'Captured PostHog event evt_01 | mcp:tools/list | 470 ms | identified',
+    'Captured event "$mcp_tool_call" for session s1',
+    'Successfully set up listener for new tool registrations',
+    'Tool search_leads already processed, skipping re-wrap',
+    'instrument() - Server already instrumented, skipping initialization',
+  ];
+  const trouble = [
+    'Warning: PostHog MCP analytics failed to publish tool event - TypeError: x',
+    'WARN: Tool "search_leads" already has \'context\' parameter. Skipping context injection.',
+    'Failed to flush PostHog events: Error: socket hang up',
+    'Failed to capture PostHog event evt_02: RangeError: too big',
+    'intentFallback callback error: boom',
+    'beforeSend threw for event $mcp_tool_call; dropping it: TypeError: x',
+    'PostHog MCP analytics SDK Compatibility: This version only supports Model Context Protocol TypeScript SDK v1.11 and above.',
+  ];
+  for (const m of [...chatter, ...trouble]) quiet(m);
+  assert.deepEqual(logs, trouble.map(message => ({ status: 'warning', message })));
+
+  const all: Record<string, unknown>[] = [];
+  const debug = sdkLogger(entry => all.push(entry), true);
+  for (const m of [...chatter, ...trouble]) debug(m);
+  assert.equal(all.length, chatter.length + trouble.length);
+  assert.ok(all.every(e => e.status === 'debug'));
+});
+
+// Every message the installed @posthog/mcp can log is either kept as a warning or known chatter.
+// An SDK upgrade that adds a message in new wording fails here instead of being dropped unseen.
+const SDK_SRC = path.join(process.cwd(), 'node_modules', '@posthog', 'mcp', 'src');
+const SDK_CHATTER = [
+  /^Agent feedback reported/, // collectFeedback is off
+  /^Captured (PostHog )?event /, // one line per event
+  /^instrument\(\) - Server already instrumented, skipping/,
+  /^Missing tool reported:/, // reportMissing is off
+  /^resultProperties returned a promise/, // resultProperties is not used
+  /^Successfully set up listener for new tool registrations/, // one line per session
+  /^Tool \$\{[^}]+\} (already processed|callback already wrapped), skipping/,
+];
+test('analytics: every @posthog/mcp logger message is either a kept warning or known chatter', { skip: !fs.existsSync(SDK_SRC) && '@posthog/mcp source not installed' }, () => {
+  const files: string[] = [];
+  const walk = (dir: string) => {
+    for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+      const p = path.join(dir, e.name);
+      if (e.isDirectory()) walk(p);
+      else if (p.endsWith('.ts')) files.push(p);
+    }
+  };
+  walk(SDK_SRC);
+  const messages = new Set<string>();
+  for (const f of files) {
+    const src = fs.readFileSync(f, 'utf8');
+    // logger('...') written literally, and messages built in a variable first (`const message = ...`).
+    for (const m of src.matchAll(/logger\(\s*[`'"]([^`'"]{0,160})/g)) messages.add(m[1]);
+    for (const m of src.matchAll(/const message =\s*[`'"]([^`'"]{0,160})/g)) messages.add(m[1]);
+  }
+  assert.ok(messages.size >= 20, `found only ${messages.size} SDK logger messages; did the SDK layout change?`);
+  for (const message of messages) {
+    const kept: unknown[] = [];
+    sdkLogger(entry => kept.push(entry))(message);
+    assert.ok(kept.length === 1 || SDK_CHATTER.some(re => re.test(message)), `unclassified @posthog/mcp message: ${message}`);
+  }
 });
 
 test('analytics: stays off, and says why, without a project token, on an old Node or without the SDK', async () => {

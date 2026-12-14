@@ -477,6 +477,26 @@ export interface LoadOptions {
   log?: (entry: Record<string, unknown>) => void;
 }
 
+// @posthog/mcp hands every message to one logger: its real trouble ("Warning: ...", "WARN: ...",
+// "Failed to ...", anything with "error", "threw" or "compatibility") and routine chatter ("Captured PostHog event ..." on every
+// call, "Successfully set up listener ..." on every session, "already processed, skipping"). The
+// chatter came to ~30% of the lines in the pm2 log within minutes of turning analytics on (13.12.2026).
+// Keep the trouble as warnings; the rest only with MCP_ANALYTICS_DEBUG=1. Checked against all 58
+// logger messages of @posthog/mcp 1.15.0, and a test re-checks the installed SDK on every run.
+const SDK_TROUBLE = /^(warning|warn)\b|^failed\b|\b(error|threw|compatibility)\b/i;
+
+function isOn(value: string | undefined): boolean {
+  return /^(1|true|yes|on)$/i.test((value ?? '').trim());
+}
+
+/** The logger given to @posthog/mcp: SDK trouble as warnings, chatter dropped unless debugging. */
+export function sdkLogger(log: (entry: Record<string, unknown>) => void, debug = false) {
+  return (message: string) => {
+    if (debug) log({ status: 'debug', message });
+    else if (SDK_TROUBLE.test(message)) log({ status: 'warning', message });
+  };
+}
+
 function defaultLog(entry: Record<string, unknown>) {
   console.error(JSON.stringify({ ts: new Date().toISOString(), event: 'analytics', ...entry }));
 }
@@ -527,7 +547,7 @@ export async function loadAnalytics(options: LoadOptions = {}): Promise<Analytic
     intentFallback: (request: any) => inferIntent(request?.params?.name, request?.params?.arguments),
     eventOptions: () => ({ process_person_profile: false }),
     beforeSend: privacyFilter,
-    logger: (message: string) => log({ status: 'warning', message }),
+    logger: sdkLogger(log, isOn(env.MCP_ANALYTICS_DEBUG)),
   };
 
   log({ status: 'on', host, node: nodeVersion });
