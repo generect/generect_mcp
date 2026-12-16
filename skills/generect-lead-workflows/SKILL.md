@@ -31,7 +31,7 @@ count_leads (free)  →  preview_leads (cheapest paid)  →  search_leads (per r
 | `get_balance`, `get_bulk_job`, `health`, the webhook tools (`list_webhooks`, `create_webhook`, `update_webhook`, `delete_webhook`, `test_webhook`) | **free** |
 | `preview_leads` | per returned row — the cheapest way to see real people |
 | `search_leads`, `search_companies` | per returned row |
-| `resolve_profile` | per **resolved** profile — the cheapest call here; an unresolvable reference is free |
+| `normalize_profile_url` (alias `resolve_profile`) | per **converted** profile URL, the cheapest call here; a reference that cannot be converted is free |
 | `enrich_lead`, `enrich_company` | per record found; a miss is free |
 | `generate_email` | per **valid** email; a miss is free |
 | `validate_email` | per address **submitted** — every one, whatever the verdict |
@@ -46,13 +46,13 @@ own arithmetic.
 ### database vs realtime
 
 Every search and enrich runs against a cached index (cheaper, sub-second, **free
-counts**, core filters) or live LinkedIn (pricier, 5–60s, billable counts, every
-filter). Leave `mode` on `auto`: it tries cheap first and escalates only when a
+counts**, core filters) or a real-time lookup (pricier, 5 to 60 seconds, billable
+counts, every filter). Leave `mode` on `auto`: it tries cheap first and escalates only when a
 filter you passed does not exist in the cache — and tells you it did. If the
 response contains `escalated_to_realtime_because`, mention it; the user paid more
 than the cheap path would have cost.
 
-Filters that force the live index: `keywords`, `functions`, `past_company_names`,
+Filters that force the real-time lookup: `keywords`, `functions`, `past_company_names`,
 `changed_jobs`, `posted_on_linkedin`, `technologies`, `revenues_range`,
 `num_of_followers`, `company_names`. Drop them if cost matters more than reach.
 
@@ -118,13 +118,13 @@ Task: *"enrich these 50 signups and mark which are ICP-fit"*.
 2. Drop rows with no usable identifier (need one of: Generect id, LinkedIn URL,
    email, or name + company domain). Enriching garbage costs the same as
    enriching a real record.
-3. If any LinkedIn URL is the anonymous `/in/ACwAA…` kind — the shape Sales
-   Navigator leaves in exports and CRMs — put those through `resolve_profile`
-   first (up to 50 per call). It is the cheapest call on the server, and the
-   `id` it returns is what every later step accepts, so you stop guessing at an
-   identifier you cannot read. Deduplicate before the batch: the same person can
-   arrive as an `ACwAA…` id, an `ACoAA…` id and a vanity slug, those three
-   strings cannot be compared offline, and each duplicate row is a charge.
+3. If any LinkedIn URL is a Sales Navigator link or an internal-ID link
+   (`/in/ACwAA…`), put those through `normalize_profile_url` first (up to 50
+   per call) to get the standard profile URL. It is the cheapest call on the
+   server, and the `id` it returns is what every later step accepts.
+   Deduplicate before the batch: the same person can arrive as an `ACwAA…`
+   id, an `ACoAA…` id and a vanity slug, those three strings cannot be
+   compared offline, and each duplicate row is a charge.
 4. ≤10 records: `enrich_lead` per record. More: `start_bulk_job` with
    `job_type: "enrich_leads"` (max 50 per job), then `get_bulk_job`.
 5. Score against the ICP in your own code — do not pay for data to make a
@@ -216,8 +216,8 @@ chat; show the fields the user asked for.
 | `results_count: 0` | The ICP matched nothing — **or** an industry/seniority value is not a real one, which produces the same successful zero. Nothing was charged. | First re-check the filter values against `generect://vocabulary/*`. Only then loosen a filter and count again. Never "try the paid search anyway". |
 | `status: "not_sent"` with `blocked_by_vocabulary` | A value would have silently matched nothing. Nothing was sent. | Use one of the `did_you_mean` values. |
 | `status: "not_sent"` with `spend_guard` | The call's worst case exceeds the per-call ceiling. | Reduce the row count, or get the user's agreement and repeat with `confirm_spend_usd`. |
-| `needs_realtime: [...]` | Those filters do not exist in the free index. | Drop them for a free count, or ask the user before paying for a live one. |
+| `needs_realtime: [...]` | Those filters do not exist in the free index. | Drop them for a free count, or ask the user before paying for a real-time one. |
 | HTTP 400 naming a field | An industry / headcount / type value is not in the taxonomy. | Fix the value — the error names the field. Do not retry blindly. |
 | HTTP 402 / `Insufficient funds` | The account (or, with `reason: extra_usage_off`, the plan's credits) cannot pay. Nothing was charged. | Report `next_step` and stop. |
 | HTTP 429 `weekly_search_limit` | A credit plan's free full database rows for the week are spent. Nothing was charged. | Search with `detail: "thin"`; tell the user, and mention `upgrade` if they need more. |
-| Timeout on a realtime call | Live lookups take 5–60s. | Raise `timeout_ms`, or narrow the filters. Do not fire a second call — you may pay for both. |
+| Timeout on a realtime call | Real-time lookups take 5 to 60 seconds. | Raise `timeout_ms`, or narrow the filters. Do not fire a second call — you may pay for both. |

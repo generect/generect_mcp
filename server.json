@@ -3,7 +3,7 @@
   "name": "com.generect/generect-mcp",
   "title": "Generect",
   "description": "B2B leads, emails, phones, company data for AI agents. Free counts and basic search; pay per result.",
-  "version": "0.14.2",
+  "version": "0.15.0",
   "websiteUrl": "https://generect.com",
   "icons": [
     {
@@ -31,7 +31,7 @@
     {
       "registryType": "npm",
       "identifier": "generect-ultimate-mcp",
-      "version": "0.14.2",
+      "version": "0.15.0",
       "transport": {
         "type": "stdio"
       },

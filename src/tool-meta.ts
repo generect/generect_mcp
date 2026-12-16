@@ -127,6 +127,17 @@ const WEBHOOK_OUTPUT: z.ZodRawShape = {
 const PAID = { readOnlyHint: false, destructiveHint: false, openWorldHint: true } as const;
 const FREE_READ_ONLY = { readOnlyHint: true, idempotentHint: true, openWorldHint: true } as const;
 
+const PROFILE_URL_OUTPUT = {
+  ...COMMON,
+  // one `url`
+  found: z.boolean().optional(),
+  profile: z.any().optional(),
+  // a `profiles` batch
+  total: z.number().optional(),
+  resolved: z.any().optional(),
+  profiles: z.array(z.any()).optional(),
+};
+
 export const TOOL_META: Record<string, ToolMeta> = {
   // ---- free ----
   count_leads: {
@@ -224,19 +235,16 @@ export const TOOL_META: Record<string, ToolMeta> = {
     annotations: PAID,
     outputSchema: RECORD_OUTPUT,
   },
-  resolve_profile: {
-    title: 'Resolve an anonymous LinkedIn link',
+  normalize_profile_url: {
+    title: 'Normalize a LinkedIn profile URL',
     annotations: PAID,
-    outputSchema: {
-      ...COMMON,
-      // one `url`
-      found: z.boolean().optional(),
-      profile: z.any().optional(),
-      // a `profiles` batch
-      total: z.number().optional(),
-      resolved: z.any().optional(),
-      profiles: z.array(z.any()).optional(),
-    },
+    outputSchema: PROFILE_URL_OUTPUT,
+  },
+  // The name normalize_profile_url had until 0.15.0 (PRO-2469), kept so existing clients keep working.
+  resolve_profile: {
+    title: 'Normalize a LinkedIn profile URL (alias)',
+    annotations: PAID,
+    outputSchema: PROFILE_URL_OUTPUT,
   },
   generate_email: {
     title: 'Find a verified work email',
@@ -296,10 +304,11 @@ export const TOOL_ORDER: readonly string[] = [
   'preview_leads',
   'search_leads',
   'search_companies',
-  'resolve_profile',
+  'normalize_profile_url',
   'enrich_lead',
   'enrich_company',
   'get_lead_by_url',
+  'resolve_profile',
   'generate_email',
   'validate_email',
   'find_phone',
