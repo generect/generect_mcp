@@ -833,7 +833,7 @@ test('search_companies reports the removed fallback_from_leads flag', async () =
 });
 
 // ---------------------------------------------------------------------------
-// resolve_profile — reveal who is behind an obfuscated /in/ACwAA… link
+// normalize_profile_url (resolve_profile until 0.15.0): a Sales Navigator or internal-id link to the standard profile URL
 // ---------------------------------------------------------------------------
 
 const RESOLVED = {
@@ -859,9 +859,9 @@ const RESOLVE_ONE: Route = {
   body: { data: RESOLVED, meta: { amount_charged: 0.0005 } },
 };
 
-test('resolve_profile: posts the reference to the single endpoint and reports the API charge', async () => {
+test('normalize_profile_url: posts the reference to the single endpoint and reports the API charge', async () => {
   const { tools, calls } = harness([TIER_ROUTE, RESOLVE_ONE]);
-  const r = out(await tools.resolve_profile({ url: 'https://www.linkedin.com/in/ACwAAA0pmqQBms' }, EXTRA));
+  const r = out(await tools.normalize_profile_url({ url: 'https://www.linkedin.com/in/ACwAAA0pmqQBms' }, EXTRA));
   const call = calls.find(c => /profile\/resolve/.test(c.url))!;
   assert.equal(call.url, 'https://api.test/api/v1/profile/resolve/');
   assert.deepEqual(call.body, { linkedin_url: 'https://www.linkedin.com/in/ACwAAA0pmqQBms' });
@@ -872,25 +872,25 @@ test('resolve_profile: posts the reference to the single endpoint and reports th
   assert.equal(r.cost.operation, 'profile_resolve');
 });
 
-test('resolve_profile: `id` is an alias for `url`, not a separate field the API sees', async () => {
+test('normalize_profile_url: `id` is an alias for `url`, not a separate field the API sees', async () => {
   const { tools, calls } = harness([TIER_ROUTE, RESOLVE_ONE]);
-  await tools.resolve_profile({ id: 'oleg-zaremba' }, EXTRA);
+  await tools.normalize_profile_url({ id: 'oleg-zaremba' }, EXTRA);
   const call = calls.find(c => /profile\/resolve/.test(c.url))!;
   assert.deepEqual(call.body, { linkedin_url: 'oleg-zaremba' });
 });
 
-test('resolve_profile: compact drops the expiring photo URLs; compact false keeps the raw record', async () => {
+test('normalize_profile_url: compact drops the expiring photo URLs; compact false keeps the raw record', async () => {
   const { tools } = harness([TIER_ROUTE, RESOLVE_ONE]);
-  const compact = out(await tools.resolve_profile({ url: 'x' }, EXTRA));
+  const compact = out(await tools.normalize_profile_url({ url: 'x' }, EXTRA));
   assert.ok(!('profile_photo' in compact.profile), 'signed photo URLs expire — not worth the tokens by default');
   assert.ok(!('sales_id' in compact.profile), 'duplicate of id');
 
   const { tools: tools2 } = harness([TIER_ROUTE, RESOLVE_ONE]);
-  const raw = out(await tools2.resolve_profile({ url: 'x', compact: false }, EXTRA));
+  const raw = out(await tools2.normalize_profile_url({ url: 'x', compact: false }, EXTRA));
   assert.equal(raw.profile.profile_photo, RESOLVED.profile_photo);
 });
 
-test('resolve_profile: a batch goes to the bulk endpoint and keeps error rows in place', async () => {
+test('normalize_profile_url: a batch goes to the bulk endpoint and keeps error rows in place', async () => {
   const { tools, calls } = harness([
     TIER_ROUTE,
     {
@@ -902,7 +902,7 @@ test('resolve_profile: a batch goes to the bulk endpoint and keeps error rows in
     },
   ]);
   const r = out(
-    await tools.resolve_profile(
+    await tools.normalize_profile_url(
       { profiles: ['https://www.linkedin.com/in/ACwAAA0pmqQBms', 'not a linkedin reference'] },
       EXTRA,
     ),
@@ -919,31 +919,57 @@ test('resolve_profile: a batch goes to the bulk endpoint and keeps error rows in
   assert.deepEqual(r.profiles[1], { input: 'not a linkedin reference', error: 'Not a LinkedIn profile URL or id.' });
 });
 
-test('resolve_profile: with no reference at all it asks, without spending a request', async () => {
+test('normalize_profile_url: with no reference at all it asks, without spending a request', async () => {
   const { tools, calls } = harness([TIER_ROUTE, RESOLVE_ONE]);
-  const r = await tools.resolve_profile({}, EXTRA);
+  const r = await tools.normalize_profile_url({}, EXTRA);
   assert.equal(r.isError, true);
   assert.match(r.content[0].text, /profiles/);
   assert.ok(!calls.some(c => /profile\/resolve/.test(c.url)), 'must not call the API without a reference');
 });
 
-test('resolve_profile: an empty batch is not silently sent as a batch', async () => {
+test('normalize_profile_url: an empty batch is not silently sent as a batch', async () => {
   const { tools, calls } = harness([TIER_ROUTE, RESOLVE_ONE]);
-  const r = await tools.resolve_profile({ profiles: [] }, EXTRA);
+  const r = await tools.normalize_profile_url({ profiles: [] }, EXTRA);
   assert.equal(r.isError, true);
   assert.ok(!calls.some(c => /bulk/.test(c.url)));
 });
 
-test('resolve_profile: the price survives a tier that does not list this service type', async () => {
+test('normalize_profile_url: the price survives a tier that does not list this service type', async () => {
   // The backend seeds no ServicePrice row for api_profile_resolve, so the tier
   // endpoint has no field for it — the list price must still be the real one.
   const { tools } = harness([
     TIER_ROUTE,
     { match: /\/profile\/resolve\/$/, body: { data: RESOLVED, meta: { amount_charged: 0.0005 } } },
   ]);
-  const r = out(await tools.resolve_profile({ url: 'x' }, EXTRA));
+  const r = out(await tools.normalize_profile_url({ url: 'x' }, EXTRA));
   assert.equal(r.cost.amount_charged_usd, 0.0005, 'the receipt always quotes the biller, never our arithmetic');
   assert.match(r.cost.billed, /per resolved profile/i);
+});
+
+test('resolve_profile: still works as an alias, with the same request, result and price (PRO-2469)', async () => {
+  const one = harness([TIER_ROUTE, RESOLVE_ONE]);
+  const viaNew = out(await one.tools.normalize_profile_url({ url: 'https://www.linkedin.com/in/ACwAAA0pmqQBms' }, EXTRA));
+  const two = harness([TIER_ROUTE, RESOLVE_ONE]);
+  const viaOld = out(await two.tools.resolve_profile({ url: 'https://www.linkedin.com/in/ACwAAA0pmqQBms' }, EXTRA));
+  assert.deepEqual(viaOld, viaNew);
+  const oldCall = two.calls.find(c => /profile\/resolve/.test(c.url))!;
+  const newCall = one.calls.find(c => /profile\/resolve/.test(c.url))!;
+  assert.equal(oldCall.url, newCall.url);
+  assert.deepEqual(oldCall.body, newCall.body);
+});
+
+test('normalize_profile_url and its alias publish the same input schema, and neither describes de-anonymising anyone', () => {
+  const configs: Record<string, any> = {};
+  const server: any = { registerTool: (name: string, config: any) => (configs[name] = config) };
+  registerTools(server, (async () => new Response('{}')) as any, 'https://api.test', '');
+  const shape = (n: string) => Object.keys(configs[n].inputSchema.shape ?? configs[n].inputSchema).sort();
+  assert.deepEqual(shape('resolve_profile'), shape('normalize_profile_url'));
+  assert.match(configs.normalize_profile_url.description, /^Converts a Sales Navigator link or an internal LinkedIn ID link/);
+  assert.match(configs.resolve_profile.description, /^Alias of normalize_profile_url/);
+  for (const name of ['normalize_profile_url', 'resolve_profile']) {
+    const text = [configs[name].description, configs[name].title, JSON.stringify(configs[name].inputSchema)].join(' ');
+    assert.doesNotMatch(text, /reveal|anonymous|obfuscated|who is behind|live LinkedIn/i, name);
+  }
 });
 
 // ---------------------------------------------------------------------------
@@ -1199,6 +1225,7 @@ test("every successful payload validates against the tool's own output schema", 
     preview_leads: { job_titles: ['CEO'] },
     search_leads: { job_titles: ['CEO'] },
     search_companies: { industries: ['Software Development'] },
+    normalize_profile_url: { url: 'https://www.linkedin.com/in/ACwAAA1' },
     resolve_profile: { url: 'https://www.linkedin.com/in/ACwAAA1' },
     enrich_lead: { id: 'ACwAAA1' },
     enrich_company: { domain: 'stripe.com' },
@@ -2268,6 +2295,12 @@ test('answers that are not errors pass the client schema check: refusals, guards
     },
   ]);
   const cases: Array<[string, string, any, (r: any) => void]> = [
+    [
+      'normalize_profile_url',
+      'a batch',
+      { profiles: ['https://www.linkedin.com/in/ACwAAA0pmqQBms', 'not a linkedin reference'] },
+      r => assert.equal(r.total, 2),
+    ],
     [
       'resolve_profile',
       'a batch',

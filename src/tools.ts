@@ -469,7 +469,7 @@ function nextPageArgs(args: any, rows: any[], idField: 'id' | 'sales_id' = 'id')
 // database vs realtime
 // ---------------------------------------------------------------------------
 // Every search/enrich operation exists twice: `database` (cached, sub-second,
-// cheaper, free counts) and `realtime` (live LinkedIn, pricier, billable counts).
+// cheaper, free counts) and `realtime` (a real-time lookup, pricier, billable counts).
 // The cheap mode supports a smaller filter set, and the API rejects the rest
 // with a precise 400 that names the offending filter. So instead of hardcoding a
 // filter taxonomy that silently rots as the API grows, `auto` mode TRIES the
@@ -495,7 +495,7 @@ function modeParam(what: string) {
   return z
     .enum(['auto', 'database', 'realtime'])
     .describe(
-      `Data mode. "database" = Generect's own index: sub-second, free counts, free thin rows (see detail) or cheaper full rows; it accepts a subset of the filters today and names any it rejects. "realtime" = live LinkedIn lookup, 5–60s, billed per row, accepts every realtime filter. "auto" (default) tries database first and escalates to realtime only if a filter you passed is rejected there (the escalation is reported, and is refused above the per-call spend ceiling). Pick "database" explicitly when ${what} and cost matters more than freshness.`,
+      `Data mode. "database" = Generect's own index: sub-second, free counts, free thin rows (see detail) or cheaper full rows; it accepts a subset of the filters today and names any it rejects. "realtime" = a real-time lookup, 5 to 60 seconds, billed per row, accepts every realtime filter. "auto" (default) tries database first and escalates to realtime only if a filter you passed is rejected there (the escalation is reported, and is refused above the per-call spend ceiling). Pick "database" explicitly when ${what} and cost matters more than freshness.`,
     )
     .optional();
 }
@@ -1899,80 +1899,93 @@ export function registerTools(server: McpServer, fetcher: Fetcher, apiBase: stri
     },
   );
 
-  // 10. resolve_profile
+  // 10. normalize_profile_url, and resolve_profile: its name until 0.15.0 (PRO-2469),
+  // kept as an alias with the same input, handler and price so existing clients keep working.
+  const PROFILE_URL_SCHEMA = {
+    url: z
+      .string()
+      .describe(
+        'A single LinkedIn person reference: profile URL of any flavour (including /in/ACwAA… and /sales/lead/…), a public identifier, an internal id (ACwAA… or ACoAA…) or an urn. Matched case-insensitively.',
+      )
+      .optional(),
+    id: z.string().describe('Alias for `url`, with the same accepted values. Use whichever reads better.').optional(),
+    profiles: z
+      .array(z.string())
+      .max(50)
+      .describe(
+        'Batch mode: 1 to 50 references, mixed freely. One row per input, in input order, each either a resolved profile or {input, error}. Duplicates are billed per row, so deduplicate first.',
+      )
+      .optional(),
+    compact: compactParam('profile'),
+    timeout_ms: PAGING.timeout_ms,
+  };
+
+  const normalizeProfileUrl = async (args: any, extra: any) => {
+    try {
+      const Authorization = await resolveAuthHeader(extra);
+      const headers = apiHeaders(Authorization);
+      const shape = (profile: any) => (args?.compact !== false ? compactProfile(profile) : profile);
+
+      if (Array.isArray(args?.profiles) && args.profiles.length > 0) {
+        const data = await callApi(
+          fetcher,
+          `${apiBase}${V1}/profile/resolve/bulk/`,
+          { method: 'POST', headers, body: JSON.stringify({ profiles: args.profiles }) },
+          timeoutOf(args),
+        );
+        const rows: any[] = Array.isArray(data?.data) ? data.data : [];
+        return result({
+          // The API's own counts, not ours: `resolved` is exactly what was billed.
+          total: data?.meta?.total ?? rows.length,
+          resolved: data?.meta?.resolved ?? rows.filter(r => !r?.error).length,
+          cost: receipt('profile_resolve', data),
+          profiles: rows.map(row => (row?.error ? { input: row.input ?? null, error: row.error } : shape(row))),
+        });
+      }
+
+      const value = args?.url ?? args?.id;
+      if (!value) {
+        return {
+          isError: true,
+          content: [
+            {
+              type: 'text' as const,
+              text: 'Pass `url` (or `id`) for one profile, or `profiles` for a batch of up to 50.',
+            },
+          ],
+        };
+      }
+      const data = await callApi(
+        fetcher,
+        `${apiBase}${V1}/profile/resolve/`,
+        { method: 'POST', headers, body: JSON.stringify({ linkedin_url: value }) },
+        timeoutOf(args),
+      );
+      const profile = data?.data ?? null;
+      return result({
+        found: !!profile,
+        cost: receipt('profile_resolve', data),
+        profile: profile ? shape(profile) : null,
+      });
+    } catch (err: unknown) {
+      return apiError(err);
+    }
+  };
+
+  loggedTool(
+    registrar,
+    'normalize_profile_url',
+    `Converts a Sales Navigator link or an internal LinkedIn ID link (\`/in/ACwAA…\`) into the standard profile URL. ${priceTag('profile_resolve')} Also accepts a public profile id or an urn. \`profiles\` (up to 50) converts a batch in one call. The \`id\` it returns is the identifier enrich_lead, generate_email and find_phone accept, so this is the cheap first step before a full record. Returns the profile URL, ids, name and headline only (no location, company or work history; enrich_lead has those). The numeric member id is not accepted as input; it comes back as \`linkedin_id\`.`,
+    PROFILE_URL_SCHEMA,
+    normalizeProfileUrl,
+  );
+
   loggedTool(
     registrar,
     'resolve_profile',
-    `Reveal who is behind an anonymous LinkedIn profile link. ${priceTag('profile_resolve')} Takes the obfuscated links that Sales Navigator leaves in exports, CRMs and ad platforms (\`linkedin.com/in/ACwAA…\`), plus Sales Navigator lead URLs, bare profile ids and urns, and returns the real profile URL and identity. \`profiles\` (up to 50) resolves a batch in one call. The \`id\` it returns is the identifier enrich_lead, generate_email and find_phone accept, so this is the cheap first step before a full record. Returns identity only (no location, company or work history; enrich_lead has those). The numeric member id is not accepted as input (LinkedIn answers 403 to it); it comes back as \`linkedin_id\`.`,
-    {
-      url: z
-        .string()
-        .describe(
-          'A single LinkedIn person reference: profile URL of any flavour (including /in/ACwAA… and /sales/lead/…), a public identifier, an obfuscated id (ACwAA… or ACoAA…) or an urn. Matched case-insensitively.',
-        )
-        .optional(),
-      id: z.string().describe('Alias for `url`, with the same accepted values. Use whichever reads better.').optional(),
-      profiles: z
-        .array(z.string())
-        .max(50)
-        .describe(
-          'Batch mode: 1–50 references, mixed freely. One row per input, in input order, each either a resolved profile or {input, error}. Duplicates are billed per row, so deduplicate first.',
-        )
-        .optional(),
-      compact: compactParam('profile'),
-      timeout_ms: PAGING.timeout_ms,
-    },
-    async (args, extra) => {
-      try {
-        const Authorization = await resolveAuthHeader(extra);
-        const headers = apiHeaders(Authorization);
-        const shape = (profile: any) => (args?.compact !== false ? compactProfile(profile) : profile);
-
-        if (Array.isArray(args?.profiles) && args.profiles.length > 0) {
-          const data = await callApi(
-            fetcher,
-            `${apiBase}${V1}/profile/resolve/bulk/`,
-            { method: 'POST', headers, body: JSON.stringify({ profiles: args.profiles }) },
-            timeoutOf(args),
-          );
-          const rows: any[] = Array.isArray(data?.data) ? data.data : [];
-          return result({
-            // The API's own counts, not ours: `resolved` is exactly what was billed.
-            total: data?.meta?.total ?? rows.length,
-            resolved: data?.meta?.resolved ?? rows.filter(r => !r?.error).length,
-            cost: receipt('profile_resolve', data),
-            profiles: rows.map(row => (row?.error ? { input: row.input ?? null, error: row.error } : shape(row))),
-          });
-        }
-
-        const value = args?.url ?? args?.id;
-        if (!value) {
-          return {
-            isError: true,
-            content: [
-              {
-                type: 'text' as const,
-                text: 'Pass `url` (or `id`) for one profile, or `profiles` for a batch of up to 50.',
-              },
-            ],
-          };
-        }
-        const data = await callApi(
-          fetcher,
-          `${apiBase}${V1}/profile/resolve/`,
-          { method: 'POST', headers, body: JSON.stringify({ linkedin_url: value }) },
-          timeoutOf(args),
-        );
-        const profile = data?.data ?? null;
-        return result({
-          found: !!profile,
-          cost: receipt('profile_resolve', data),
-          profile: profile ? shape(profile) : null,
-        });
-      } catch (err: unknown) {
-        return apiError(err);
-      }
-    },
+    `Alias of normalize_profile_url, kept for backwards compatibility: the same input, result and price. ${priceTag('profile_resolve')}`,
+    PROFILE_URL_SCHEMA,
+    normalizeProfileUrl,
   );
 
   // 11. generate_email

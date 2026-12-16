@@ -131,7 +131,7 @@ The views follow the host's theme (light and dark), fonts and layout, and work o
 |------|--------|
 | `search_leads`, `search_companies` with `detail: "full"`, in realtime mode and once the free quota is used up | per returned row |
 | `preview_leads` | per returned row (`count_only: true` is free) |
-| `resolve_profile` | per resolved profile, the cheapest paid call; an unresolvable link is free |
+| `normalize_profile_url` | per converted profile URL, the cheapest paid call; a link that cannot be converted is free. Converts a Sales Navigator link or an internal LinkedIn ID link (`/in/ACwAA…`) into the standard profile URL. `resolve_profile`, its name before 0.15.0, still works as an alias |
 | `enrich_lead`, `get_lead_by_url` | per record found |
 | `enrich_company` | per record found |
 | `generate_email` | per valid email found |
@@ -160,11 +160,11 @@ Thin lead rows carry id, name, job title, seniority, location and company (name,
 
 ### Database and realtime
 
-Search and enrich run against the Generect database (sub-second, free counts) or a live LinkedIn lookup (5 to 60 seconds, billed counts, every filter). Tools take `mode`:
+Search and enrich run against the Generect database (sub-second, free counts) or a real-time lookup (5 to 60 seconds, billed counts, every filter). Tools take `mode`:
 
 - `auto` (default) tries the database first and escalates only if the API says a filter you passed is not supported there. The escalation is reported and is refused above the spend ceiling.
 - `database` never escalates: an unsupported filter is an error, not a bigger bill.
-- `realtime` goes live directly. Counting live costs money, so `count_*` run it only when asked for explicitly.
+- `realtime` goes to the real-time lookup directly. A real-time count costs money, so `count_*` run it only when asked for explicitly.
 
 ### Filter vocabularies
 
