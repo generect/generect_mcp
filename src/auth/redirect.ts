@@ -119,6 +119,54 @@ export function isGoogleConnectedAppsRedirect(uri: string): boolean {
   }
 }
 
+/**
+ * Clients we have withdrawn, keyed by redirect host. A client whose callback is
+ * on one of these hosts is refused whatever MCP_REDIRECT_POLICY says: at
+ * registration, at /oauth/authorize (also when it registered before the entry
+ * was added), at /oauth/broker and at /oauth/token for both grants. The value
+ * is the message the user sees. To retire another client, add its host here.
+ *
+ * PRO-2468: Generect Prospector, our Chrome extension, was withdrawn on
+ * 16 December 2026. Installed copies keep running in browsers and would
+ * otherwise sign in again and get a fresh API key. A Chrome extension's OAuth
+ * callback is `https://<extension-id>.chromiumapp.org/`, so the host names the
+ * extension. Other extensions on chromiumapp.org are not affected.
+ */
+const PROSPECTOR_WITHDRAWN =
+  'Generect Prospector, the Chrome extension, was withdrawn on 16 December 2026 and can no longer ' +
+  'connect to Generect. Please use Generect at app.generect.com instead.';
+
+export const RETIRED_REDIRECT_HOSTS: ReadonlyMap<string, string> = new Map([
+  // Chrome Web Store item.
+  ['jbhiodfokcgbbhmdddadfllcbhijgpfn.chromiumapp.org', PROSPECTOR_WITHDRAWN],
+  // Unpacked development build (its key is pinned in the manifest).
+  ['ccoeocpajcfpooneapmgjoedgeicjoni.chromiumapp.org', PROSPECTOR_WITHDRAWN],
+  // Placeholder ID of the probe client registered while building it (2026-09-09).
+  ['abcdefghijklmnopabcdefghijklmnop.chromiumapp.org', PROSPECTOR_WITHDRAWN],
+]);
+
+/** Why a redirect URI belongs to a withdrawn client, or null when it does not. */
+export function retiredRedirectReason(uri: unknown): string | null {
+  if (typeof uri !== 'string' || !uri) return null;
+  try {
+    // URL lower-cases the host; a trailing dot names the same host.
+    const host = new URL(uri).hostname.replace(/\.$/, '');
+    return RETIRED_REDIRECT_HOSTS.get(host) ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/** Why a registered client is withdrawn: any of its redirect URIs is on the list. */
+export function retiredClientReason(client: { redirectUris?: unknown } | null | undefined): string | null {
+  if (!client || !Array.isArray(client.redirectUris)) return null;
+  for (const uri of client.redirectUris) {
+    const reason = retiredRedirectReason(uri);
+    if (reason) return reason;
+  }
+  return null;
+}
+
 /** Hosts allowed in strict mode: our own domains plus known first-party clients. */
 function isFirstPartyHost(hostname: string): boolean {
   const host = hostname.toLowerCase();
@@ -183,6 +231,8 @@ export function isValidRedirectUri(uri: string): boolean {
   // Embedded credentials do nothing for a callback and are a classic way to
   // make `https://claude.ai@evil.example/cb` read as claude.ai.
   if (url.username || url.password) return false;
+  // A withdrawn client (PRO-2468), whatever the policy.
+  if (retiredRedirectReason(uri)) return false;
 
   const scheme = url.protocol.slice(0, -1);
 
