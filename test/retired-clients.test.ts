@@ -65,15 +65,16 @@ const redirect = await import('../src/auth/redirect.ts');
 const upstream: string[] = [];
 const realFetch = globalThis.fetch;
 globalThis.fetch = (async (input: any, init?: any) => {
-  const url = String(input instanceof Request ? input.url : input);
-  if (!url.startsWith(API_BASE)) return realFetch(input, init);
-  upstream.push(url.slice(API_BASE.length));
+  const url = new URL(String(input instanceof Request ? input.url : input));
+  if (url.origin !== API_BASE) return realFetch(input, init);
+  const path = url.pathname;
+  upstream.push(path);
   const json = (body: unknown, status = 200) =>
     new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
-  if (url.includes('/api/auth/users/me/')) return json({ id: 1 });
-  if (url.includes('/api/auth/jwt/create/')) return json({ access: 'session-jwt' });
-  if (url.includes('/api/auth/api_tokens/') && (init?.method ?? 'GET') === 'GET') return json({ results: [] });
-  if (url.includes('/api/auth/api_tokens/')) return json({ token: 'minted-key' }, 201);
+  if (path === '/api/auth/users/me/') return json({ id: 1 });
+  if (path === '/api/auth/jwt/create/') return json({ access: 'session-jwt' });
+  if (path === '/api/auth/api_tokens/' && (init?.method ?? 'GET') === 'GET') return json({ results: [] });
+  if (path === '/api/auth/api_tokens/') return json({ token: 'minted-key' }, 201);
   return json({}, 404);
 }) as typeof fetch;
 
