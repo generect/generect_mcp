@@ -24,6 +24,8 @@ import {
   redirectPolicyHint,
   describeRedirectTarget,
   isGoogleConnectedAppsRedirect,
+  retiredRedirectReason,
+  retiredClientReason,
   MAX_REDIRECT_URIS,
 } from './redirect.js';
 import { generateAccessToken, ACCESS_TOKEN_TTL_SECONDS, getOAuthBaseUrl } from './jwt.js';
@@ -225,6 +227,32 @@ async function loginAndMintToken(
   }
 }
 
+// PRO-2468: a withdrawn client (RETIRED_REDIRECT_HOSTS in ./redirect.ts) gets no
+// working credential. Registration refuses its callback, but a client that
+// registered before its entry was added is already in storage, so authorize,
+// broker and token check the redirect URI a request names AND the stored client.
+function retiredReason(redirectUri: unknown, client?: OAuthClient | null): string | null {
+  return retiredRedirectReason(redirectUri) ?? retiredClientReason(client);
+}
+
+function logRetiredRefusal(endpoint: string, clientId: unknown, redirectUri: unknown): void {
+  console.error(
+    JSON.stringify({
+      ts: new Date().toISOString(),
+      event: 'retired_client_refused',
+      endpoint,
+      client_id: typeof clientId === 'string' ? clientId.slice(0, 200) : null,
+      redirect_uri: typeof redirectUri === 'string' ? redirectUri.slice(0, 200) : null,
+    }),
+  );
+}
+
+// The authorize endpoints answer a person in a browser window: show them why.
+function refuseRetiredPage(res: Response, endpoint: string, clientId: unknown, redirectUri: unknown, reason: string) {
+  logRetiredRefusal(endpoint, clientId, redirectUri);
+  res.status(403).send(renderErrorPage({ error: 'unauthorized_client', errorDescription: reason }));
+}
+
 // Why a client could not be resolved — surfaced to the operator in logs and to
 // the user in the error page. "Unknown client_id" on its own is misleading: the
 // usual cause is that we REFUSED the client (disallowed redirect), not that it
@@ -284,6 +312,12 @@ async function resolveClient(clientId: string, ip?: string): Promise<OAuthClient
 
     // Validate redirect URIs from the metadata document against the policy
     for (const uri of metadata.redirect_uris) {
+      const retired = retiredRedirectReason(uri);
+      if (retired) {
+        lastResolveFailure = retired;
+        logRetiredRefusal('client_metadata', clientId, uri);
+        return null;
+      }
       if (!isValidRedirectUri(uri)) {
         lastResolveFailure = `Client ${clientId} declares redirect_uri ${uri}, which this server will not accept. ${redirectPolicyHint()}`;
         console.error(`[oauth] Rejected metadata client ${clientId}: disallowed redirect_uri ${uri}`);
@@ -377,6 +411,10 @@ async function handleAuthorizeGet(req: Request, res: Response) {
     return;
   }
 
+  // A withdrawn client is told so first, whether or not its client_id is still known.
+  const retiredByUri = retiredRedirectReason(redirectUri);
+  if (retiredByUri) return void refuseRetiredPage(res, 'authorize', clientId, redirectUri, retiredByUri);
+
   if (!codeChallenge) {
     res
       .status(400)
@@ -426,6 +464,10 @@ async function handleAuthorizeGet(req: Request, res: Response) {
     );
     return;
   }
+
+  // Registered before its entry was added: storage still has it.
+  const retiredClient = retiredClientReason(client);
+  if (retiredClient) return void refuseRetiredPage(res, 'authorize', clientId, redirectUri, retiredClient);
 
   if (!validateRedirectUri(client, redirectUri)) {
     res
@@ -538,6 +580,14 @@ async function handleBroker(req: Request, res: Response) {
     return;
   }
 
+  // No code for a withdrawn client, even from a handoff that was created earlier.
+  const retired = retiredReason(h.redirectUri, getClient(h.clientId));
+  if (retired) {
+    logRetiredRefusal('broker', h.clientId, h.redirectUri);
+    res.status(403).json({ error: 'unauthorized_client', error_description: retired });
+    return;
+  }
+
   if (!apiToken || !apiToken.trim()) {
     res.status(400).json({ error: 'invalid_request', error_description: 'api_token is required.' });
     return;
@@ -589,11 +639,18 @@ async function handleAuthorizePost(req: Request, res: Response) {
     return;
   }
 
+  // Before any credential is checked or an API key is minted for a withdrawn client.
+  const retiredByUri = retiredRedirectReason(redirectUri);
+  if (retiredByUri) return void refuseRetiredPage(res, 'authorize_post', clientId, redirectUri, retiredByUri);
+
   const client = await resolveClient(clientId, req.ip);
   if (!client) {
     res.status(400).send(renderErrorPage({ error: 'invalid_client', errorDescription: 'Unknown client_id' }));
     return;
   }
+
+  const retiredClient = retiredClientReason(client);
+  if (retiredClient) return void refuseRetiredPage(res, 'authorize_post', clientId, redirectUri, retiredClient);
 
   if (!validateRedirectUri(client, redirectUri)) {
     res.status(400).send(renderErrorPage({ error: 'invalid_request', errorDescription: 'Invalid redirect_uri' }));
@@ -785,6 +842,13 @@ async function handleToken(req: Request, res: Response) {
     return;
   }
 
+  const retired = retiredReason(redirectUri, client);
+  if (retired) {
+    logRetiredRefusal('token', clientId, redirectUri);
+    res.status(400).json({ error: 'unauthorized_client', error_description: retired });
+    return;
+  }
+
   const authCode = consumeAuthCode(code);
   if (!authCode) {
     res.status(400).json({
@@ -876,6 +940,14 @@ async function handleRefreshGrant(req: Request, res: Response) {
     return;
   }
 
+  // Refresh tokens issued before the client was withdrawn stop yielding access tokens.
+  const retired = retiredClientReason(getClient(stored.clientId));
+  if (retired) {
+    logRetiredRefusal('token_refresh', stored.clientId, null);
+    res.status(400).json({ error: 'unauthorized_client', error_description: retired });
+    return;
+  }
+
   try {
     const accessToken = await generateAccessToken(stored.apiToken, stored.userId, stored.clientId);
     if (keepsRefreshToken(getClient(stored.clientId)) && extendRefreshToken(refreshToken) !== null) {
@@ -959,6 +1031,13 @@ async function handleRegister(req: Request, res: Response) {
   }
 
   for (const uri of normalizedRedirectUris) {
+    // A withdrawn client gets its own answer, not the generic policy text.
+    const retired = retiredRedirectReason(uri);
+    if (retired) {
+      logRetiredRefusal('register', null, uri);
+      res.status(400).json({ error: 'invalid_redirect_uri', error_description: retired });
+      return;
+    }
     if (!isValidRedirectUri(uri)) {
       // Previously a silent 400: an integration attempt was refused with no trace
       // of who tried or why.
