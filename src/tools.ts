@@ -22,6 +22,8 @@ import {
 import { TOOL_META, TOOL_ORDER } from './tool-meta.js';
 import { registerResources } from './resources.js';
 import { registerPrompts } from './prompts.js';
+import { createAccountAccess, LEADS_OFF_CODE, LEADS_OFF_MESSAGE } from './access.js';
+import { installAccountView } from './account-view.js';
 import {
   checkVocabulary,
   applyCanonicalizations,
@@ -284,13 +286,57 @@ async function callApi(fetcher: Fetcher, url: string, init: RequestInit, timeout
   return data;
 }
 
+/**
+ * The API's machine-readable reason for a refusal. Older refusals say it in
+ * `error` (402 `extra_usage_off`, 429 `weekly_search_limit`); the error handler's
+ * `error_kwargs` put newer ones in `code` (403 `leads_off`, `account_suspended`,
+ * API-key refusals). Until 0.16.0 only `error` was read, so a 403 leads_off reached
+ * the model as a bare "responded with 403".
+ */
+function apiReason(body: any): string | null {
+  if (!body || typeof body !== 'object') return null;
+  if (typeof body.error === 'string' && body.error) return body.error;
+  if (typeof body.code === 'string' && body.code) return body.code;
+  return null;
+}
+
+/** The API's human-readable `message`, when it sends one beside `detail`. */
+function apiMessage(body: any): string | null {
+  return body && typeof body === 'object' && typeof body.message === 'string' && body.message ? body.message : null;
+}
+
+/** What an account without people data can do instead (403 leads_off, api_parser PRO-2499). */
+const LEADS_OFF_STEP =
+  'Nothing was charged. This account has no people data: people search, people profiles and phone numbers are not available, so repeating this call returns the same refusal. What it can do: search and count companies (search_companies, count_companies), enrich a company by domain or name (enrich_company), find a work email with generate_email from first_name, last_name and the company domain, and verify addresses with validate_email.';
+
+/** generate_email on such an account: a candidate named by lead_id or LinkedIn URL is refused, a name and domain is not. */
+const LEADS_OFF_EMAIL_STEP =
+  'Nothing was charged for the refused candidates. This account finds work emails from a first name, a last name and the company domain only: a lead_id or a LinkedIn URL is refused (403 leads_off). Repeat those candidates as {first_name, last_name, domain}.';
+
+const isLeadsOff = (err: any) => err?.status === 403 && apiReason(err?.body) === LEADS_OFF_CODE;
+
 // Builds an MCP error result the LLM can act on (real status + reason), flagged
 // with isError so clients don't treat it as a successful empty payload.
 function apiError(err: any) {
   const status = err?.status ?? null;
   const detail = err?.detail ?? null;
   const body = err?.body && typeof err.body === 'object' ? err.body : {};
-  const reason: string | null = typeof body.error === 'string' ? body.error : null;
+  const reason = apiReason(body);
+  const message = apiMessage(body);
+  if (isLeadsOff(err)) {
+    return {
+      ...result({
+        error: 'People data is not available on this account (HTTP 403, code leads_off).',
+        status,
+        code: LEADS_OFF_CODE,
+        message: message ?? LEADS_OFF_MESSAGE,
+        reason,
+        next_step: LEADS_OFF_STEP,
+        cost: { operation: 'none', amount_charged_usd: 0, billed: 'refused before anything was looked up or charged' },
+      }),
+      isError: true,
+    } as any;
+  }
   // Every refusal for want of money is a 402, whatever it says: plan credits spent with extra usage off, a team
   // wallet, a seat cap, an empty balance (PRO-2230). A few older paths still say it with a 400.
   const insufficient = status === 402 || (typeof detail === 'string' && /insufficient funds/i.test(detail));
@@ -318,6 +364,8 @@ function apiError(err: any) {
       status,
       detail,
       ...(reason ? { reason } : {}),
+      ...(typeof body.code === 'string' && body.code ? { code: body.code } : {}),
+      ...(message ? { message } : {}),
       ...(body.plan_credits ? { plan_credits: body.plan_credits } : {}),
       ...(body.weekly_search_rows ? { weekly_search_rows: body.weekly_search_rows } : {}),
       ...(body.upgrade ? { upgrade: body.upgrade } : {}),
@@ -1147,9 +1195,11 @@ const PAGING = {
 const IDENTIFY_LEAD = {
   lead_id: z
     .string()
-    .describe('Generect lead id from search / preview / enrich results: the cheapest and most accurate identifier.')
+    .describe(
+      'Generect lead id from search / preview / enrich results: the most accurate identifier. Accounts with people data access only.',
+    )
     .optional(),
-  linkedin_url: z.string().describe('LinkedIn profile URL.').optional(),
+  linkedin_url: z.string().describe('LinkedIn profile URL. Accounts with people data access only.').optional(),
   first_name: z.string().describe('First name (name+domain mode).').optional(),
   last_name: z.string().describe('Last name (name+domain mode).').optional(),
   domain: z.string().describe('Company domain without protocol, e.g. "stripe.com" (name+domain mode).').optional(),
@@ -1171,6 +1221,21 @@ function leadIdentifier(args: any, domainField: 'domain' | 'company'): Record<st
     { status: 400 },
   );
 }
+
+// generate_email and start_bulk_job read differently to an account without people data
+// (src/account-view.ts): the same tool, fewer inputs.
+const GENERATE_EMAIL_TAIL = `\`candidates\` resolves several people in one call; more than 10 go to an async bulk job instead, which returns a job_id for get_bulk_job. A result's \`email_status\`, when the API sends it, says how sure the address is: \`verified\`; \`catchall_verified\` (the domain accepts any address, but Microsoft, Google or Mimecast confirmed this mailbox); \`catchall_unverified\` ("Probably valid": the domain accepts any address and nobody confirmed the mailbox). A \`catchall_unverified\` address is delivered and not billed: its amount_charged_usd is 0, and it is a likely address, not a confirmed one.`;
+
+const GENERATE_EMAIL_DESCRIPTION = `Find and verify a work email from a person's first name, last name and company domain. ${priceTag('email_find')} Accounts with people data access can also name the person by lead_id or LinkedIn URL. ${GENERATE_EMAIL_TAIL}`;
+
+const GENERATE_EMAIL_LEADS_OFF = `Find and verify a work email from a person's first name, last name and company domain. ${priceTag('email_find')} ${GENERATE_EMAIL_TAIL}`;
+
+const START_BULK_JOB_TAIL =
+  'Billable at the same per-record rate as the single-record tool, and the whole cost is reserved at submit time: a submitted job keeps running (and charging) even if nobody polls it. Meant for a list the user has approved. get_bulk_job polls it, and a webhook (create_webhook) reports when it finishes.';
+
+const START_BULK_JOB_DESCRIPTION = `Submit up to 50 records for asynchronous processing and get a job_id back: work emails from names and company domains, or company enrichment; phone numbers and people enrichment are available to accounts with people data access. ${START_BULK_JOB_TAIL}`;
+
+const START_BULK_JOB_LEADS_OFF = `Submit up to 50 records for asynchronous processing and get a job_id back: work emails from first name, last name and company domain, or company enrichment. ${START_BULK_JOB_TAIL}`;
 
 export function registerTools(server: McpServer, fetcher: Fetcher, apiBase: string, apiKey: string) {
   const registrar = createRegistrar(server);
@@ -1204,6 +1269,13 @@ export function registerTools(server: McpServer, fetcher: Fetcher, apiBase: stri
   const priceBook = (authorization: string, headers: Record<string, string>) =>
     fetchPriceBook(fetcher, apiBase, authorization, headers);
 
+  // Does the caller's account have people data? (src/access.ts)
+  const access = createAccountAccess(fetcher, apiBase);
+  // On company results: the answer tools/list already got, never a new lookup. Only a
+  // known "no people data" is reported; the view then offers no people search.
+  const peopleDataFlag = (authorization: string) =>
+    access.peek(authorization) === true ? { people_data: false } : {};
+
   // =========================================================================
   // FREE PRE-FLIGHT — the tools an agent should reach for first
   // =========================================================================
@@ -1212,7 +1284,7 @@ export function registerTools(server: McpServer, fetcher: Fetcher, apiBase: stri
   loggedTool(
     registrar,
     'count_leads',
-    `How many leads match an ICP, and what pulling them would cost at this account's prices. ${priceTag('count_database')} It is the only way to size an audience without paying per row, which makes it the first step before search_leads. A realtime count is not free ($${listPrice('count_realtime')} flat at the Tier 0 list price); it runs only when mode:"realtime" is passed explicitly.`,
+    `How many people match an ICP, and what pulling them would cost at this account's prices. Available to accounts with people data access. ${priceTag('count_database')} It sizes an audience without paying per row, ahead of search_leads. A realtime count is not free ($${listPrice('count_realtime')} flat at the Tier 0 list price); it runs only when mode:"realtime" is passed explicitly.`,
     {
       ...LEAD_FILTERS,
       ...LEGACY_LEAD_SHAPE,
@@ -1332,7 +1404,7 @@ export function registerTools(server: McpServer, fetcher: Fetcher, apiBase: stri
   loggedTool(
     registrar,
     'count_companies',
-    `How many companies match an ICP, and what pulling them would cost. ${priceTag('count_database')} The first step before search_companies. As with count_leads, a realtime count costs $${listPrice('count_realtime')} at the Tier 0 list price and runs only when mode:"realtime" is passed explicitly.`,
+    `How many companies match an ICP (industry, size, location, company type), and what pulling them would cost at this account's prices. ${priceTag('count_database')} It sizes a market without paying per row, ahead of search_companies. A realtime count is not free ($${listPrice('count_realtime')} flat at the Tier 0 list price); it runs only when mode:"realtime" is passed explicitly.`,
     {
       ...COMPANY_FILTERS,
       ...LEGACY_COMPANY_SHAPE,
@@ -1415,7 +1487,7 @@ export function registerTools(server: McpServer, fetcher: Fetcher, apiBase: stri
   loggedTool(
     registrar,
     'get_balance',
-    `Account balance, month-to-date usage and this account's own per-operation prices. ${priceTag('count_database')} balance_usd is the wallet; grants_usd is bonus and plan credit in dollars (sign-up bonus, perks, plan allowance), reported apart. On a credit plan, plan_credits gives the plan in its own credits: credits_per_month, credits_spent and credits_remaining this period, renews_at, extra_usage (whether the wallet pays once the credits are spent), pays_for_api (whether API calls such as generate_email, validate_email, find_phone and previews spend these credits first) and weekly_search_rows (free full database search rows left this week; null when the plan has none). An account can work while balance_usd is near zero when its plan pays: judge by plan_credits, not by the wallet alone. Grants are spent only on the operations each one covers: a promo perk may not pay for API calls and never pays for phone numbers, so the figures do not add up to what the account can spend. Useful before a batch of paid work (what the user can afford) and after it (what was spent). These are the account's real rates; prices in tool descriptions are list prices.`,
+    `Account balance, month-to-date usage and this account's own per-operation prices. ${priceTag('count_database')} balance_usd is the wallet; grants_usd is bonus and plan credit in dollars (sign-up bonus, perks, plan allowance), reported apart. On a credit plan, plan_credits gives the plan in its own credits: credits_per_month, credits_spent and credits_remaining this period, renews_at, extra_usage (whether the wallet pays once the credits are spent), pays_for_api (whether API calls such as generate_email and validate_email spend these credits first) and weekly_search_rows (free full database search rows left this week; null when the plan has none). An account can work while balance_usd is near zero when its plan pays: judge by plan_credits, not by the wallet alone. Grants are spent only on the operations each one covers: a promo perk may not pay for API calls, so the figures do not add up to what the account can spend. Useful before a batch of paid work (what the user can afford) and after it (what was spent). These are the account's real rates; prices in tool descriptions are list prices.`,
     {
       include_transactions: z
         .number()
@@ -1507,7 +1579,7 @@ export function registerTools(server: McpServer, fetcher: Fetcher, apiBase: stri
   loggedTool(
     registrar,
     'search_leads',
-    `Return leads (people) matching an ICP. Free by default while the account has free thin rows left today (a daily quota; detail "thin" guarantees $0). detail "full" is ${priceTag('search_database').replace(/^Billable: /, 'billable: ')} Realtime, and an automatic escalation to it, are billed per row too. count_leads sizes the audience for free first. Rows never include email or phone; generate_email (which takes the lead id) and find_phone add those for the ids you keep. Ordering is not stable, so pages are fetched by passing the ids you already have in exclude_ids rather than by offset.`,
+    `People matching an ICP (job title, seniority, location, employer). Available to accounts with people data access. Free by default while the account has free thin rows left today (a daily quota; detail "thin" guarantees $0). detail "full" is ${priceTag('search_database').replace(/^Billable: /, 'billable: ')} Realtime, and an automatic escalation to it, are billed per row too. count_leads gives the size for free. Rows carry no email or phone; generate_email accepts a row's lead id. Ordering is not stable, so pages are fetched by passing the ids already returned in exclude_ids rather than by offset.`,
     {
       ...LEAD_FILTERS,
       ...LEGACY_LEAD_SHAPE,
@@ -1603,7 +1675,7 @@ export function registerTools(server: McpServer, fetcher: Fetcher, apiBase: stri
   loggedTool(
     registrar,
     'search_companies',
-    `Return companies matching an ICP. Free by default while the account has free thin rows left today (a daily quota; detail "thin" guarantees $0). Thin rows carry no domain; enrich_company adds it for the ones you keep. detail "full" is ${priceTag('search_database').replace(/^Billable: /, 'billable: ')} Realtime is billed per row too. count_companies sizes the result for free first. headcount_range is a snapshot taken when the record was indexed and can lag the company's current size; the filter itself is applied at query time.`,
+    `Companies matching an ICP: industry, headcount, HQ location, company type, technologies. Free by default while the account has free thin rows left today (a daily quota; detail "thin" guarantees $0). Thin rows carry no domain; enrich_company returns it, and the domain is what generate_email takes with a person's name. detail "full" is ${priceTag('search_database').replace(/^Billable: /, 'billable: ')} Realtime is billed per row too. count_companies sizes the result for free first. headcount_range is a snapshot taken when the record was indexed and can lag the company's current size; the filter itself is applied at query time.`,
     {
       ...COMPANY_FILTERS,
       ...LEGACY_COMPANY_SHAPE,
@@ -1671,6 +1743,7 @@ export function registerTools(server: McpServer, fetcher: Fetcher, apiBase: stri
           ...weeklyFacts(data),
           companies: Array.isArray(companies) ? (compact ? companies.map(compactCompany) : companies) : companies,
           next_page_args: nextPageArgs(args, Array.isArray(companies) ? companies : []),
+          ...peopleDataFlag(Authorization),
         });
       } catch (err: unknown) {
         return apiError(err);
@@ -1682,7 +1755,7 @@ export function registerTools(server: McpServer, fetcher: Fetcher, apiBase: stri
   loggedTool(
     registrar,
     'preview_leads',
-    `A cheap look at the actual people behind a count, before a full search. ${priceTag('preview')} Preview rows carry a Generect \`id\`, so the usual flow is: preview many, pick the few that fit, then enrich_lead or generate_email only on those. By the API contract preview rows are masked (no LinkedIn URL, domain, email or phone); an account that gets more than that cannot rely on it.`,
+    `A low-cost sample of the people behind a count, before a full search. Available to accounts with people data access. ${priceTag('preview')} Preview rows carry a Generect \`id\` that enrich_lead and generate_email accept. By the API contract preview rows are masked (no LinkedIn URL, domain, email or phone); an account that gets more than that cannot rely on it.`,
     {
       ...LEAD_FILTERS,
       ...LEGACY_LEAD_SHAPE,
@@ -1778,7 +1851,7 @@ export function registerTools(server: McpServer, fetcher: Fetcher, apiBase: stri
   loggedTool(
     registrar,
     'enrich_lead',
-    `Full profile for one known person, by Generect id, LinkedIn URL or work email (reverse lookup). ${priceTag('enrich_database')} Not found costs nothing. The \`id\` from a search or preview result is the most accurate identifier. start_bulk_job handles many people at once.`,
+    `Full profile for one known person, by Generect id, LinkedIn URL or work email (reverse lookup). Available to accounts with people data access. ${priceTag('enrich_database')} Not found costs nothing. The \`id\` from a search or preview result is the most accurate identifier. start_bulk_job handles many people at once.`,
     {
       id: z.string().describe('Generect lead id from search/preview.').optional(),
       linkedin_url: z.string().describe('LinkedIn profile URL.').optional(),
@@ -1821,7 +1894,7 @@ export function registerTools(server: McpServer, fetcher: Fetcher, apiBase: stri
   loggedTool(
     registrar,
     'enrich_company',
-    `Full profile for one known company, by Generect id, LinkedIn URL, domain or name. ${priceTag('enrich_database')} Not found costs nothing. Domain is the most reliable identifier after id; name matching is fuzzy.`,
+    `Full company record for one known company, by Generect id, LinkedIn URL, domain or name: domain, website, industry, headcount, HQ location. ${priceTag('enrich_database')} Not found costs nothing. Domain is the most reliable identifier after id; name matching is fuzzy.`,
     {
       id: z.string().describe('Generect company id.').optional(),
       linkedin_url: z.string().describe('LinkedIn company page URL.').optional(),
@@ -1854,6 +1927,7 @@ export function registerTools(server: McpServer, fetcher: Fetcher, apiBase: stri
           mode,
           cost: receipt(mode === 'database' ? 'enrich_database' : 'enrich_realtime', data),
           company: company && args?.compact !== false ? compactCompany(company) : company,
+          ...peopleDataFlag(Authorization),
         });
       } catch (err: unknown) {
         return apiError(err);
@@ -1865,7 +1939,7 @@ export function registerTools(server: McpServer, fetcher: Fetcher, apiBase: stri
   loggedTool(
     registrar,
     'get_lead_by_url',
-    `Alias of enrich_lead for a LinkedIn profile URL, kept for backwards compatibility. ${priceTag('enrich_database')} enrich_lead does the same and also accepts a Generect id (the most accurate identifier) or an email for reverse lookup.`,
+    `Alias of enrich_lead for a LinkedIn profile URL, kept for backwards compatibility. Available to accounts with people data access. ${priceTag('enrich_database')} enrich_lead does the same and also accepts a Generect id (the most accurate identifier) or an email for reverse lookup.`,
     {
       url: z.string().describe('LinkedIn profile URL (e.g. https://www.linkedin.com/in/username/).'),
       ...LEGACY_ENRICH_SHAPE,
@@ -1975,7 +2049,7 @@ export function registerTools(server: McpServer, fetcher: Fetcher, apiBase: stri
   loggedTool(
     registrar,
     'normalize_profile_url',
-    `Converts a Sales Navigator link or an internal LinkedIn ID link (\`/in/ACwAA…\`) into the standard profile URL. ${priceTag('profile_resolve')} Also accepts a public profile id or an urn. \`profiles\` (up to 50) converts a batch in one call. The \`id\` it returns is the identifier enrich_lead, generate_email and find_phone accept, so this is the cheap first step before a full record. Returns the profile URL, ids, name and headline only (no location, company or work history; enrich_lead has those). The numeric member id is not accepted as input; it comes back as \`linkedin_id\`.`,
+    `Converts a Sales Navigator link or an internal LinkedIn ID link (\`/in/ACwAA…\`) into the standard profile URL. Available to accounts with people data access. ${priceTag('profile_resolve')} Also accepts a public profile id or an urn. \`profiles\` (up to 50) converts a batch in one call. The \`id\` it returns is the identifier enrich_lead, generate_email and find_phone accept. Returns the profile URL, ids, name and headline only (no location, company or work history; enrich_lead has those). The numeric member id is not accepted as input; it comes back as \`linkedin_id\`.`,
     PROFILE_URL_SCHEMA,
     normalizeProfileUrl,
   );
@@ -1983,7 +2057,7 @@ export function registerTools(server: McpServer, fetcher: Fetcher, apiBase: stri
   loggedTool(
     registrar,
     'resolve_profile',
-    `Alias of normalize_profile_url, kept for backwards compatibility: the same input, result and price. ${priceTag('profile_resolve')}`,
+    `Alias of normalize_profile_url, kept for backwards compatibility: the same input, result and price. Available to accounts with people data access. ${priceTag('profile_resolve')}`,
     PROFILE_URL_SCHEMA,
     normalizeProfileUrl,
   );
@@ -1992,7 +2066,7 @@ export function registerTools(server: McpServer, fetcher: Fetcher, apiBase: stri
   loggedTool(
     registrar,
     'generate_email',
-    `Find and verify a work email. ${priceTag('email_find')} Identifies the person by lead_id (most accurate), LinkedIn URL or first name, last name and domain. \`candidates\` resolves several people in one call; more than 10 go to an async bulk job instead, which returns a job_id for get_bulk_job. A result's \`email_status\`, when the API sends it, says how sure the address is: \`verified\`; \`catchall_verified\` (the domain accepts any address, but Microsoft, Google or Mimecast confirmed this mailbox); \`catchall_unverified\` ("Probably valid": the domain accepts any address and nobody confirmed the mailbox). A \`catchall_unverified\` address is delivered and not billed: its amount_charged_usd is 0, and it is a likely address, not a confirmed one.`,
+    GENERATE_EMAIL_DESCRIPTION,
     {
       ...IDENTIFY_LEAD,
       middle_name: z.string().describe('Middle name (optional, improves pattern matching).').optional(),
@@ -2007,7 +2081,9 @@ export function registerTools(server: McpServer, fetcher: Fetcher, apiBase: stri
               middle_name: z.string().optional(),
               domain: z.string().optional(),
             })
-            .describe('One of: {lead_id} | {linkedin_url} | {first_name,last_name,domain}'),
+            .describe(
+              'One of: {first_name,last_name,domain} | {lead_id} | {linkedin_url}; the last two for accounts with people data access.',
+            ),
         )
         .describe('Batch mode. Each entry uses the same identifier rules as the single-person form.')
         .optional(),
@@ -2043,6 +2119,8 @@ export function registerTools(server: McpServer, fetcher: Fetcher, apiBase: stri
         const targets = batch.length > 0 ? batch : [args];
         // the first refusal for want of money, whose reason and plan numbers the agent needs (SalesAR, 28.11)
         let refusal: any = null;
+        // candidates named by lead_id or LinkedIn URL on an account without people data (403 leads_off)
+        let peopleRefused = 0;
         const settled = await Promise.all(
           targets.map(async t => {
             try {
@@ -2056,14 +2134,17 @@ export function registerTools(server: McpServer, fetcher: Fetcher, apiBase: stri
               );
               return { input: body, ...(data?.data ?? {}), amount_charged_usd: data?.meta?.amount_charged ?? null };
             } catch (err: any) {
-              const reason = typeof err?.body?.error === 'string' ? err.body.error : undefined;
+              const reason = apiReason(err?.body);
+              const message = apiMessage(err?.body);
               if (err?.status === 402 && refusal === null) refusal = err;
+              if (isLeadsOff(err)) peopleRefused += 1;
               return {
                 input: t,
                 error: String(err?.message ?? err),
                 status: err?.status ?? null,
                 detail: err?.detail ?? null,
                 ...(reason ? { reason } : {}),
+                ...(message ? { message } : {}),
               };
             }
           }),
@@ -2089,7 +2170,12 @@ export function registerTools(server: McpServer, fetcher: Fetcher, apiBase: stri
                 next_step: fundingStep(typeof refusal.body?.error === 'string' ? refusal.body.error : null),
                 ...(refusal.body?.plan_credits ? { plan_credits: refusal.body.plan_credits } : {}),
               }
-            : {}),
+            : peopleRefused
+              ? {
+                  refused_people_data: peopleRefused,
+                  next_step: LEADS_OFF_EMAIL_STEP,
+                }
+              : {}),
           results: settled,
         });
       } catch (err: unknown) {
@@ -2134,7 +2220,7 @@ export function registerTools(server: McpServer, fetcher: Fetcher, apiBase: stri
   loggedTool(
     registrar,
     'find_phone',
-    `Find a phone number for one person. ${priceTag('phone_find')} The most expensive operation here, roughly 20x an email lookup, so it suits people the user has already qualified rather than a whole list. start_bulk_job takes an approved list.`,
+    `Find a phone number for one person. Available to accounts with people data access. ${priceTag('phone_find')} The most expensive operation here, roughly 20x an email lookup, so it suits people the user has already qualified rather than a whole list. start_bulk_job takes an approved list.`,
     {
       ...IDENTIFY_LEAD,
       company: z.string().describe('Company name or domain (name+company mode).').optional(),
@@ -2199,7 +2285,7 @@ export function registerTools(server: McpServer, fetcher: Fetcher, apiBase: stri
   loggedTool(
     registrar,
     'start_bulk_job',
-    'Submit up to 50 records for asynchronous processing and get a job_id back. Billable at the same per-record rate as the single-record tool, and the whole cost is reserved at submit time: a submitted job keeps running (and charging) even if nobody polls it. Meant for a list the user has approved. get_bulk_job polls it, and a webhook (create_webhook) reports when it finishes.',
+    START_BULK_JOB_DESCRIPTION,
     {
       job_type: z
         .enum(['email_find', 'phone_find', 'enrich_leads', 'enrich_companies'])
@@ -2447,7 +2533,7 @@ export function registerTools(server: McpServer, fetcher: Fetcher, apiBase: stri
   loggedTool(
     registrar,
     'create_webhook',
-    `Register a URL that receives bulk-job completion events, so scheduled or unattended workflows are notified instead of polling. Each event carries the job's results (emails, phone numbers or records) in its body. ${WEBHOOK_FREE}`,
+    `Register a URL that receives bulk-job completion events, so scheduled or unattended workflows are notified instead of polling. Each event carries the job's results (the emails or records it found) in its body. ${WEBHOOK_FREE}`,
     {
       url: z
         .string()
@@ -2566,6 +2652,21 @@ export function registerTools(server: McpServer, fetcher: Fetcher, apiBase: stri
     priceBook: (authorization, headers) => priceBook(authorization, headers),
   });
   registerPrompts(server);
+
+  // What each account lists (PRO-2526): one free users/me per credential, cached.
+  // A credential that cannot be read, or an API that does not answer, keeps the
+  // full list; the API refuses people calls on its own (403 leads_off).
+  installAccountView(
+    server,
+    async ctx => {
+      try {
+        return await access.leadsOff(await resolveAuthHeader(ctx));
+      } catch {
+        return null;
+      }
+    },
+    { generate_email: GENERATE_EMAIL_LEADS_OFF, start_bulk_job: START_BULK_JOB_LEADS_OFF },
+  );
 }
 
 /**

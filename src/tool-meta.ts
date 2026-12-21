@@ -103,6 +103,8 @@ const SEARCH_OUTPUT: z.ZodRawShape = {
   // A credit plan's free full rows this week (weeklyFacts in src/tools.ts, api_parser PRO-2230).
   weekly_search_rows: z.any().optional(),
   weekly_note: z.string().optional(),
+  // false on an account without people data (PRO-2526): the company view offers no people search then.
+  people_data: z.boolean().optional(),
 };
 
 const RECORD_OUTPUT: z.ZodRawShape = {
@@ -111,6 +113,7 @@ const RECORD_OUTPUT: z.ZodRawShape = {
   mode: z.string().optional(),
   lead: z.any().optional(),
   company: z.any().optional(),
+  people_data: z.boolean().optional(),
 };
 
 /** Changes state on Generect's side but removes nothing. */
@@ -263,6 +266,8 @@ export const TOOL_META: Record<string, ToolMeta> = {
       // Candidates refused for want of credits or money, and the plan they ran out on (api_parser PRO-2230).
       refused_for_funds: z.number().optional(),
       plan_credits: z.any().optional(),
+      // Candidates named by lead_id or LinkedIn URL on an account without people data (403 leads_off, PRO-2526).
+      refused_people_data: z.number().optional(),
     },
   },
   validate_email: {

@@ -391,6 +391,11 @@ export function companiesView(
   const issue = problem(data);
   if (issue) return problemCard('Companies', issue);
   const companies: any[] = Array.isArray(data.companies) ? data.companies : [];
+  // An account without people data (people_data: false, PRO-2526) has no one to find there.
+  const peopleButton =
+    data.people_data === false
+      ? ''
+      : '<button class="primary" data-action="people-at-companies">Find decision makers here</button>';
   const total = data.results_count;
   const sub = `${num(companies.length, fmt)}${typeof total === 'number' ? ` of ${num(total, fmt)}` : ''} · ${
     modeLabel(data.mode) || 'Generect'
@@ -411,7 +416,7 @@ export function companiesView(
       .join('');
     return `${header('Companies', sub, costBadge(data, fmt))}<div class="table-wrap"><table><thead><tr><th>Name</th><th>Industry</th><th>Size</th><th>HQ</th><th>Domain</th></tr></thead><tbody>${body}</tbody></table></div>${testNote(
       data,
-    )}<div class="bar"><div class="status">${esc(num(companies.length, fmt))} companies</div><button class="primary" data-action="people-at-companies">Find decision makers here</button></div>`;
+    )}<div class="bar"><div class="status">${esc(num(companies.length, fmt))} companies</div>${peopleButton}</div>`;
   }
   const shown = companies.slice(0, 5);
   const rows = shown
@@ -433,7 +438,7 @@ export function companiesView(
     : '';
   return `${header('Companies', sub, `${costBadge(data, fmt)}${expand}`)}<div class="rows">${rows}</div>${more}${testNote(
     data,
-  )}<div class="actions"><button class="primary" data-action="people-at-companies">Find decision makers here</button>${
+  )}<div class="actions">${peopleButton}${
     ui.canFullscreen ? `<button data-action="fullscreen">Open as a table</button>` : ''
   }</div>`;
 }
@@ -551,7 +556,11 @@ function companyProfile(c: any, data: any, fmt: Fmt): string {
     initials(name),
   )}</div><div class="who"><div class="name">${esc(name ?? 'Unnamed')}</div><div class="meta">${esc(pick(c, 'domain') ?? '')}</div></div></div>${
     facts ? `<div class="facts">${facts}</div>` : ''
-  }${testNote(data)}<div class="actions"><button class="primary" data-action="people-at-company" data-name="${esc(name ?? '')}">Find decision makers</button>${
+  }${testNote(data)}<div class="actions">${
+    data.people_data === false
+      ? ''
+      : `<button class="primary" data-action="people-at-company" data-name="${esc(name ?? '')}">Find decision makers</button>`
+  }${
     url ? `<button data-action="open-link" data-url="${esc(url)}">Website</button>` : ''
   }</div>`;
 }

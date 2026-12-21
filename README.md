@@ -5,8 +5,8 @@
 <h1 align="center">Generect MCP Server</h1>
 
 <p align="center">
-  B2B lead and company data for AI agents.<br>
-  Counting an audience and thin search rows are free. You pay per result, with no subscription.
+  Company data, work emails and email verification for AI agents.<br>
+  Counting companies and thin company rows are free. You pay per result, with no subscription.
 </p>
 
 <p align="center">
@@ -18,17 +18,17 @@
 
 ## What it does
 
-Generect is a live B2B contact and company data platform (web app, API and MCP server) with pay-as-you-go pricing: searching in the app is free, you pay per result (such as a valid email found, a phone number found or a record exported), and no subscription or annual contract is required.
+Generect is a B2B company data and work email platform (web app, API and MCP server) with pay-as-you-go pricing: you pay per result (such as a valid email found or a company record found), and no subscription or annual contract is required.
 
-This server gives Claude, ChatGPT, Cursor or your own agent access to the Generect B2B database: people and companies by ICP, emails, phones and full profiles.
+This server gives Claude, ChatGPT, Cursor or your own agent access to Generect: search and count companies by industry, size, location and type, enrich a company from its domain or name, find a person's work email from their first name, last name and company domain, and verify email addresses.
 
-Use it as an email finder (work email from a name and company), an email verifier, a phone finder, B2B people and company search by title, industry, location and size, or contact enrichment from a LinkedIn URL, all from one MCP server.
-
-- **Free to explore.** Counting an audience is free, and so is a database search with thin rows (who, role, where, which company), up to a daily row quota per account.
-- **Pay for what you keep.** Emails are billed only when a valid one is found, phones only when found, full profiles per record found.
+- **Free to explore.** Counting companies is free, and so is a company search with thin rows (name, industry, size, HQ), up to a daily row quota per account.
+- **Pay for what you keep.** Emails are billed only when a valid one is found, company records per record found, verification per address checked.
 - **No surprise bills.** Every tool says up front whether it costs money, every response carries a `cost` block with the amount actually charged, and calls above a spend ceiling need an explicit confirmation. Tools that can charge are not marked read-only, so Claude and other hosts ask before running them (choose "Always allow" for the ones you trust); counting, balance and health run without asking.
 - **Safe to try.** A test key returns realistic fictional data at real speed and charges nothing.
-- **Interactive in the chat.** In Claude, ChatGPT and other hosts that support MCP Apps, results come back as cards you can act on: an audience card with prices, a lead table where you pick people and find their emails, company and profile cards, your balance.
+- **Interactive in the chat.** In Claude, ChatGPT and other hosts that support MCP Apps, results come back as cards you can act on: a market size card with prices, company cards and tables, the emails found, your balance.
+
+Accounts with people data access also have people search, people profiles and phone numbers: see [Tools for accounts with people data access](#tools-for-accounts-with-people-data-access). Every other account gets a tool list without them.
 
 ## Connect
 
@@ -101,12 +101,12 @@ Hosts that support the [MCP Apps](https://modelcontextprotocol.io/extensions/app
 
 | Tool | What you see |
 |------|--------------|
-| `count_leads`, `count_companies` | The audience size, your filters, what the next step costs at your prices, and a button to see the first 25 |
-| `search_leads`, `preview_leads` | The top people inline; open all of them as a table, filter, select, and find work emails right there. You confirm the maximum before anything is spent, a miss is free, and found emails go back to Claude so it can use them |
-| `search_companies` | Company cards and a table, with a one-click ask for decision makers at them |
-| `enrich_lead`, `get_lead_by_url`, `enrich_company` | A profile card with the experience timeline and a find-email button |
-| `get_balance` | Balance, this month's spend and your per-operation prices |
+| `count_companies` | The number of matching companies, your filters, what the next step costs at your prices, and a button to see the first 25 |
+| `search_companies` | Company cards and a table |
+| `enrich_company` | A company card with its website |
 | `generate_email` | Which emails were found and what it cost |
+| `get_balance` | Balance, this month's spend and your per-operation prices |
+| `count_leads`, `search_leads`, `preview_leads`, `enrich_lead`, `get_lead_by_url` | For accounts with people data access: the audience size, a people table with a find-email step (you confirm the maximum before anything is spent), a profile card; the company views then also offer a people search at those companies |
 
 The views follow the host's theme (light and dark), fonts and layout, and work on phones. Results from a test key are labelled as fictional.
 
@@ -116,9 +116,7 @@ The views follow the host's theme (light and dark), fonts and layout, and work o
 
 | Tool | What it does |
 |------|--------------|
-| `count_leads` | How many people match an ICP, and what the next step costs at your rates. Start here. |
-| `count_companies` | The same for companies. |
-| `search_leads` | People matching an ICP. Free with the default thin rows (database mode, daily quota). |
+| `count_companies` | How many companies match an ICP (industry, size, location, type), and what the next step costs at your rates. |
 | `search_companies` | Companies matching an ICP. Free with the default thin rows (database mode, daily quota). |
 | `get_balance` | Balance, your real per-operation prices, and optionally spend by operation or by token. |
 | `get_bulk_job` | Poll a bulk job (the work was billed at submit time); waits up to `wait_seconds` (default 20) while it runs. |
@@ -129,34 +127,54 @@ The views follow the host's theme (light and dark), fonts and layout, and work o
 
 | Tool | Billed |
 |------|--------|
-| `search_leads`, `search_companies` with `detail: "full"`, in realtime mode and once the free quota is used up | per returned row |
-| `preview_leads` | per returned row (`count_only: true` is free) |
-| `normalize_profile_url` | per converted profile URL, the cheapest paid call; a link that cannot be converted is free. Converts a Sales Navigator link or an internal LinkedIn ID link (`/in/ACwAA…`) into the standard profile URL. `resolve_profile`, its name before 0.15.0, still works as an alias |
-| `enrich_lead`, `get_lead_by_url` | per record found |
-| `enrich_company` | per record found |
-| `generate_email` | per valid email found |
+| `search_companies` with `detail: "full"`, in realtime mode and once the free quota is used up | per returned row |
+| `enrich_company` | per record found: domain, website, industry, headcount, HQ |
+| `generate_email` | per valid email found; takes a first name, a last name and the company domain |
 | `validate_email` | per email submitted, whatever the verdict |
-| `find_phone` | per phone found, the most expensive operation |
-| `start_bulk_job` | per record, reserved when the job is submitted |
+| `start_bulk_job` | per record, reserved when the job is submitted: work emails from names and domains, or company enrichment, up to 50 per job |
 
 Prices depend on your account tier: `get_balance` returns yours, and every response reports what was actually charged.
 
 ### A budget-safe flow
 
 ```
-count_leads (free)  →  search_leads, thin rows (free)  →  generate_email on the ids you keep (per valid email)
-                                                        →  enrich_lead / find_phone only where needed
+count_companies (free)  →  search_companies, thin rows (free)  →  enrich_company on the ones you keep (per record found)
+                                                                →  generate_email with first name, last name, domain (per valid email)
+                                                                →  validate_email for addresses you already have (per address)
 ```
+
+### Tools for accounts with people data access
+
+Some accounts have people data access. They see eight more tools, and two of the tools above take more:
+
+| Tool | What it does | Billed |
+|------|--------------|--------|
+| `count_leads` | How many people match an ICP | free |
+| `search_leads` | People matching an ICP; thin rows are free up to the daily quota | per full row |
+| `preview_leads` | A sample of the people behind a count (`count_only: true` is free) | per returned row |
+| `enrich_lead`, `get_lead_by_url` | One person's profile, by Generect id, LinkedIn URL or email | per record found |
+| `normalize_profile_url` | Converts a Sales Navigator link or an internal LinkedIn ID link (`/in/ACwAA…`) into the standard profile URL; `resolve_profile`, its name before 0.15.0, still works as an alias | per converted URL |
+| `find_phone` | A phone number for one person, the most expensive operation | per phone found |
+
+On these accounts `generate_email` also takes a `lead_id` or a LinkedIn URL, and `start_bulk_job` also runs `phone_find` and `enrich_leads`.
+
+### Which tools an account sees
+
+The server asks the Generect API once per key which data the account has (`GET /api/auth/users/me/`, free, cached for 5 minutes) and lists the tools that fit it. An account without people data sees 14 tools: everything in the Free and Billable tables above. For it, `generate_email` takes a first name, a last name and the company domain, and `start_bulk_job` and the webhooks cover email and company jobs.
+
+- A people call that still reaches the server (from a client that cached an older list) is refused by the API with HTTP 403 `leads_off` before anything is looked up or charged. The tool result carries the API's message and what the account can do instead.
+- When the API cannot be asked (a timeout, an error), the server lists every tool. The API still refuses people calls on its own.
+- Hosts cache a tool list, often for the whole conversation. After an account's access changes, a new conversation (or the host's "refresh tools" action) shows the new list.
 
 ### Thin and full rows
 
-`search_leads` and `search_companies` take `detail`:
+`search_companies` (and `search_leads`) take `detail`:
 
 - left out (default): thin rows while the free tier is available. Once it is not (quota spent, a custom-contract account), the search continues with full rows billed per row and says so in `thin_unavailable`.
 - `"thin"`: free rows only. Never billed and never escalated to realtime; a spent quota returns a 429.
 - `"full"`: the whole record, billed per row.
 
-Thin lead rows carry id, name, job title, seniority, location and company (name, id, industry, country). Thin company rows carry id, name, industry, headcount range, HQ city and country, company type and founding year. Neither carries a LinkedIn URL, domain, contacts or history: `generate_email` takes the lead id directly, and `enrich_lead` / `enrich_company` return the full record.
+Thin company rows carry id, name, industry, headcount range, HQ city and country, company type and founding year, but no domain: `enrich_company` returns it with the full record. For accounts with people data access, thin lead rows carry id, name, job title, seniority, location and company; `generate_email` takes the lead id directly, and `enrich_lead` returns the full record.
 
 ### Database and realtime
 
@@ -185,7 +203,7 @@ generect://account/balance              balance and month-to-date usage
 
 ### Prompts
 
-Workflow prompts appear as slash commands in clients that support them: `size_an_audience`, `build_prospect_list`, `enrich_my_list` and `spend_report`. Each one starts from the free step.
+Workflow prompts appear as slash commands in clients that support them. `spend_report` is there for every account; `size_an_audience`, `build_prospect_list` and `enrich_my_list` run on the people tools, so only accounts with people data access see them. Each one starts from the free step.
 
 ### Spend ceiling
 
