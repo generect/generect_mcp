@@ -13,6 +13,7 @@
   <a href="https://www.npmjs.com/package/generect-ultimate-mcp"><img src="https://img.shields.io/npm/v/generect-ultimate-mcp?label=npm" alt="npm version"></a>
   <a href="https://registry.modelcontextprotocol.io/?q=com.generect"><img src="https://img.shields.io/badge/MCP%20Registry-com.generect%2Fgenerect--mcp-black" alt="MCP Registry"></a>
   <a href="https://docs.generect.com/integrations/mcp"><img src="https://img.shields.io/badge/docs-docs.generect.com-black" alt="Docs"></a>
+  <a href="https://glama.ai/mcp/servers/generect/generect_mcp"><img src="https://glama.ai/mcp/servers/generect/generect_mcp/badges/score.svg" alt="Generect MCP server on Glama"></a>
   <a href="LICENSE"><img src="https://img.shields.io/npm/l/generect-ultimate-mcp" alt="License"></a>
 </p>
 
@@ -94,6 +95,10 @@ Requires Node 20 or newer. Optional: `GENERECT_API_BASE` (default `https://api.g
 ### Test mode
 
 Use a `test_…` key from [app.generect.com/settings/api](https://app.generect.com/settings/api) in any of the configs above. Every tool then answers with fictional data, shows what the real call would have cost and charges nothing. Results carry `test_mode: true` so an agent cannot mistake them for real people. See [Test mode](https://docs.generect.com/api-reference/test-mode).
+
+### Try it on Glama
+
+The [Generect listing on Glama](https://glama.ai/mcp/servers/generect/generect_mcp) shows every tool with its description and the server's quality score. To call the tools from the browser before you add the server to a client, open it in [Glama's MCP Inspector](https://glama.ai/mcp/inspector).
 
 ## Interactive results (MCP Apps)
 
