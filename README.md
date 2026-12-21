@@ -211,7 +211,7 @@ A row cap bounds results, not money. Any call whose worst case exceeds `MCP_MAX_
 
 ## Agent skill
 
-Tools let an agent call Generect; the skill teaches it the procedure above.
+Tools let an agent call Generect; the skill describes the procedure above for companies, work emails and verification: the free count first, thin rows before paid ones, enrichment only for the companies kept, and a spend report at the end.
 
 ```bash
 npx skills add generect/generect_mcp --skill generect-lead-workflows
