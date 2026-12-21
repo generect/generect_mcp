@@ -105,6 +105,16 @@ async function connect(mode: 'legacy' | { pin: string }, key: string) {
 const PEOPLE = [...PEOPLE_TOOLS];
 const meCalls = () => seen.filter(s => /\/api\/auth\/users\/me\/$/.test(s.url));
 
+/** Every description and title inside a JSON schema, with its path. */
+function schemaTexts(node: unknown, path = ''): Array<[string, string]> {
+  if (!node || typeof node !== 'object') return [];
+  return Object.entries(node as Record<string, unknown>).flatMap(([k, v]): Array<[string, string]> =>
+    (k === 'description' || k === 'title') && typeof v === 'string' ? [[`${path}.${k}`, v]] : schemaTexts(v, `${path}.${k}`),
+  );
+}
+
+const PEOPLE_PRICES = ['preview_usd_per_row', 'phone_usd_per_found_phone'];
+
 for (const [era, mode] of [
   ['2025-11-25', 'legacy'],
   ['2026-07-28', { pin: '2026-07-28' }],
@@ -147,11 +157,20 @@ for (const [era, mode] of [
         'enrich.company.bulk.completed',
       ]);
 
-      // No listed text names a tool this account does not see.
+      // No listed text, tool or parameter, names a tool this account does not see.
       const listed = new Set(names);
       for (const t of tools as any[]) {
-        for (const m of String(t.description).matchAll(/\b[a-z]+(?:_[a-z]+)+\b/g)) {
-          if (TOOL_ORDER.includes(m[0])) assert.ok(listed.has(m[0]), `${t.name} names ${m[0]}, which is not listed`);
+        const texts: Array<[string, string]> = [
+          ['description', String(t.description)],
+          ...schemaTexts(t.inputSchema, 'input'),
+          ...schemaTexts(t.outputSchema, 'output'),
+        ];
+        for (const [where, text] of texts) {
+          for (const m of text.matchAll(/\b[a-z]+(?:_[a-z]+)+\b/g)) {
+            if (TOOL_ORDER.includes(m[0]))
+              assert.ok(listed.has(m[0]), `${t.name} ${where} names ${m[0]}, which is not listed`);
+          }
+          assert.doesNotMatch(text, /lead-side/, `${t.name} ${where} points to a people field`);
         }
       }
 
@@ -179,7 +198,19 @@ for (const [era, mode] of [
       assert.equal(companies.isError, undefined);
       assert.equal(companies.structuredContent.people_data, false);
 
-      // The caller's own key asked users/me, once for the two lists and the company search.
+      // The price of the next step after a company count: company rows and emails, no people prices.
+      const count: any = await client.callTool({
+        name: 'count_companies',
+        arguments: { industries: ['Software Development'] },
+      });
+      assert.equal(count.isError, undefined);
+      const estimate = count.structuredContent.next_step_estimate;
+      assert.equal(typeof estimate.search_usd_per_row, 'number');
+      assert.equal(typeof estimate.email_usd_per_valid_email, 'number');
+      for (const k of PEOPLE_PRICES) assert.equal(estimate[k], undefined, `${k} is not quoted`);
+      assert.doesNotMatch(JSON.stringify(count.structuredContent), /preview|phone/i);
+
+      // The caller's own key asked users/me, once for the two lists and both company calls.
       assert.equal(meCalls().length, 1);
       assert.equal(meCalls()[0].authorization, `Token covered-${era}`);
     } finally {
@@ -208,7 +239,36 @@ for (const [era, mode] of [
         arguments: { industries: ['Software Development'], detail: 'thin' },
       });
       assert.equal(companies.structuredContent.people_data, undefined, 'only a known "no" is reported');
+      const count: any = await client.callTool({
+        name: 'count_companies',
+        arguments: { industries: ['Software Development'] },
+      });
+      for (const k of PEOPLE_PRICES) assert.equal(typeof count.structuredContent.next_step_estimate[k], 'number');
       assert.equal(meCalls().length, 1);
+    } finally {
+      await client.close();
+    }
+  });
+
+  test(`${era}: company tools ask users/me themselves once the cached answer is gone`, async () => {
+    const client = await connect(mode as any, `covered-cold-${era}`);
+    try {
+      await client.listTools();
+      assert.equal(meCalls().length, 1);
+      resetAccountAccessCache(); // as after the 5-minute cache, in a long session
+      const count: any = await client.callTool({
+        name: 'count_companies',
+        arguments: { industries: ['Software Development'] },
+      });
+      for (const k of PEOPLE_PRICES) assert.equal(count.structuredContent.next_step_estimate[k], undefined);
+      const companies: any = await client.callTool({
+        name: 'search_companies',
+        arguments: { industries: ['Software Development'], detail: 'thin' },
+      });
+      assert.equal(companies.structuredContent.people_data, false);
+      const company: any = await client.callTool({ name: 'enrich_company', arguments: { domain: 'acme.test' } });
+      assert.equal(company.structuredContent.people_data, false);
+      assert.equal(meCalls().length, 2, 'one new lookup, then the cache');
     } finally {
       await client.close();
     }
@@ -219,7 +279,12 @@ for (const [era, mode] of [
       const client = await connect(mode as any, `${kind}-${era}`);
       try {
         assert.equal((await client.listTools()).tools.length, TOOL_ORDER.length);
-        assert.equal(meCalls().length, 1);
+        const count: any = await client.callTool({
+          name: 'count_companies',
+          arguments: { industries: ['Software Development'] },
+        });
+        for (const k of PEOPLE_PRICES) assert.equal(typeof count.structuredContent.next_step_estimate[k], 'number');
+        assert.equal(meCalls().length, 1, 'a failed answer is kept too (30 seconds), not asked again per call');
       } finally {
         await client.close();
       }

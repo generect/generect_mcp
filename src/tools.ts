@@ -717,10 +717,14 @@ function detailParam(what: 'lead' | 'company') {
     what === 'lead'
       ? 'id, name, job_title, seniority, location, company name/id/industry/country'
       : 'id, name, industry, headcount_range, HQ country/city, company_type, founded_year';
+  const next =
+    what === 'lead'
+      ? 'generate_email takes the lead id directly, enrich_* gives the full record.'
+      : 'enrich_company gives the full record, including the domain that generate_email takes with a name.';
   return z
     .enum(['thin', 'full'])
     .describe(
-      `Row detail for the database search. Thin rows are FREE (${thin}; no LinkedIn URL, domain, contacts or history) up to a daily per-account row quota that resets at 00:00 UTC. Omitted (default): thin while the free tier is available; once it is not (quota spent, a custom-contract account, a server without the tier) the search continues as before: full rows billed per row, marked thin_unavailable in the result, under the spend ceiling. "thin": free rows only, never billed, never escalated to realtime; a spent quota is a 429 and a realtime-only filter is an error. "full": the whole record, billed per row. Browse thin, then spend only on the rows you keep: generate_email takes the lead id directly, enrich_* gives the full record.`,
+      `Row detail for the database search. Thin rows are FREE (${thin}; no LinkedIn URL, domain, contacts or history) up to a daily per-account row quota that resets at 00:00 UTC. Omitted (default): thin while the free tier is available; once it is not (quota spent, a custom-contract account, a server without the tier) the search continues as before: full rows billed per row, marked thin_unavailable in the result, under the spend ceiling. "thin": free rows only, never billed, never escalated to realtime; a spent quota is a 429 and a realtime-only filter is an error. "full": the whole record, billed per row. Browse thin, then spend only on the rows you keep: ${next}`,
     )
     .optional();
 }
@@ -970,7 +974,7 @@ const compactParam = (what: string) =>
   z
     .boolean()
     .describe(
-      `Default true: return a small per-${what} summary (including the Generect \`id\`, which every later step accepts). Set false for the full raw record (~80 fields), only worth it when you specifically need skills, education or other deep fields.`,
+      `Default true: return a small per-${what} summary (including the Generect \`id\`, which every later step accepts). Set false for the full raw record (~80 fields), only worth it when you specifically need ${what === 'company' ? 'fields the summary leaves out' : 'skills, education or other deep fields'}.`,
     )
     .optional();
 
@@ -1139,7 +1143,7 @@ const COMPANY_FILTERS = {
   company_names: z
     .array(z.string())
     .describe(
-      'Restrict to specific company names. Database mode too: as company_filters of search_leads one call takes the whole list (thousands of names), so a list of target accounts is one search, not one per company.',
+      'Restrict to specific company names. Works in database mode too, and one call takes the whole list, so a list of target accounts is one search, not one search per company.',
     )
     .optional(),
   technologies: z.array(z.string()).describe('Technologies the company uses (database: its specialities)').optional(),
@@ -1169,7 +1173,9 @@ const COMPANY_FILTERS = {
     .optional(),
   allow_unlisted_values: z
     .boolean()
-    .describe('Escape hatch for the local vocabulary check; see the lead-side field of the same name.')
+    .describe(
+      "Escape hatch. This server checks industry, headcount and company-type values against the LinkedIn vocabularies before anything is sent or billed. Set true only when you are sure a value is valid and this server's vocabulary is out of date.",
+    )
     .optional(),
 };
 
@@ -1271,10 +1277,16 @@ export function registerTools(server: McpServer, fetcher: Fetcher, apiBase: stri
 
   // Does the caller's account have people data? (src/access.ts)
   const access = createAccountAccess(fetcher, apiBase);
-  // On company results: the answer tools/list already got, never a new lookup. Only a
-  // known "no people data" is reported; the view then offers no people search.
-  const peopleDataFlag = (authorization: string) =>
-    access.peek(authorization) === true ? { people_data: false } : {};
+  // Company tools ask while their own API call runs: users/me is free and cached per key
+  // for 5 minutes (tools/list usually filled it already). Only a known "no people data"
+  // changes a result: the view then offers no people search, and count_companies quotes
+  // no people prices. A failed lookup changes nothing; the API still refuses people calls.
+  const noPeopleData = (authorization: string): Promise<boolean> =>
+    access.leadsOff(authorization).then(
+      leadsOff => leadsOff === true,
+      () => false,
+    );
+  const peopleDataFlag = (noPeople: boolean) => (noPeople ? { people_data: false } : {});
 
   // =========================================================================
   // FREE PRE-FLIGHT — the tools an agent should reach for first
@@ -1423,6 +1435,7 @@ export function registerTools(server: McpServer, fetcher: Fetcher, apiBase: stri
         const gate = gateVocabulary(args, body);
         if (gate.blocking.length > 0) return vocabularyBlocked(gate.blocking);
         const warnings = gate.warnings.length > 0 ? gate.warnings : undefined;
+        const noPeople = noPeopleData(Authorization);
 
         if (mode === 'realtime') {
           const data = await callApi(
@@ -1438,7 +1451,9 @@ export function registerTools(server: McpServer, fetcher: Fetcher, apiBase: stri
             deprecated_params_ignored: legacyUsed(args),
             vocabulary_warnings: warnings,
             cost: receipt('count_realtime', data),
-            next_step_estimate: estimateBlock(book, 'realtime', data?.data?.results_count),
+            next_step_estimate: estimateBlock(book, 'realtime', data?.data?.results_count, {
+              people: !(await noPeople),
+            }),
           });
         }
         try {
@@ -1454,7 +1469,7 @@ export function registerTools(server: McpServer, fetcher: Fetcher, apiBase: stri
             results_count: count,
             mode: 'database',
             cost: receipt('count_database', data),
-            next_step_estimate: estimateBlock(book, 'database', count),
+            next_step_estimate: estimateBlock(book, 'database', count, { people: !(await noPeople) }),
             ...(count === 0
               ? { advice: 'Zero matches. Loosen a filter or try mode:"realtime" before paying for anything.' }
               : {}),
@@ -1702,6 +1717,7 @@ export function registerTools(server: McpServer, fetcher: Fetcher, apiBase: stri
           (args?.mode ?? 'auto') === 'realtime' ? 'search_realtime' : detail.thin ? 'search_thin' : 'search_database';
         const overCeiling = spendCeiling(book, likelyOp, rows, args);
         if (overCeiling) return overCeiling;
+        const noPeople = noPeopleData(Authorization);
 
         const { data, mode, escalated_because, stopped, thin_unavailable } = await withProgress(
           extra,
@@ -1743,7 +1759,7 @@ export function registerTools(server: McpServer, fetcher: Fetcher, apiBase: stri
           ...weeklyFacts(data),
           companies: Array.isArray(companies) ? (compact ? companies.map(compactCompany) : companies) : companies,
           next_page_args: nextPageArgs(args, Array.isArray(companies) ? companies : []),
-          ...peopleDataFlag(Authorization),
+          ...peopleDataFlag(await noPeople),
         });
       } catch (err: unknown) {
         return apiError(err);
@@ -1913,6 +1929,7 @@ export function registerTools(server: McpServer, fetcher: Fetcher, apiBase: stri
           throw Object.assign(new Error('Provide exactly ONE of: id, linkedin_url, domain, name.'), { status: 400 });
         }
         const body = { [identifiers[0]]: args[identifiers[0]] };
+        const noPeople = noPeopleData(Authorization);
         const { data, mode } = await callWithMode(fetcher, {
           mode: args?.mode ?? 'auto',
           dbUrl: `${apiBase}${V1}/enrich/database/company/`,
@@ -1927,7 +1944,7 @@ export function registerTools(server: McpServer, fetcher: Fetcher, apiBase: stri
           mode,
           cost: receipt(mode === 'database' ? 'enrich_database' : 'enrich_realtime', data),
           company: company && args?.compact !== false ? compactCompany(company) : company,
-          ...peopleDataFlag(Authorization),
+          ...peopleDataFlag(await noPeople),
         });
       } catch (err: unknown) {
         return apiError(err);
@@ -2673,7 +2690,17 @@ export function registerTools(server: McpServer, fetcher: Fetcher, apiBase: stri
  * "You found N matches — here is what the next step costs." Quoted at the
  * account's own rates, for the row counts an agent actually picks.
  */
-function estimateBlock(book: PriceBook, mode: 'database' | 'realtime', count: unknown) {
+/**
+ * Prices for the step after a count. `people: false` (an account without people data,
+ * count_companies only) leaves out the preview and phone prices: those tools are not
+ * listed for it.
+ */
+function estimateBlock(
+  book: PriceBook,
+  mode: 'database' | 'realtime',
+  count: unknown,
+  { people = true }: { people?: boolean } = {},
+) {
   const searchOp: Operation = mode === 'database' ? 'search_database' : 'search_realtime';
   const rows = [10, 25, 100];
   const total = typeof count === 'number' ? count : null;
@@ -2688,9 +2715,9 @@ function estimateBlock(book: PriceBook, mode: 'database' | 'realtime', count: un
       : {}),
     search_usd_per_row: round(book.prices[searchOp]),
     search_cost_for: Object.fromEntries(rows.map(n => [`${n}_rows`, estimate(book, searchOp, n)])),
-    preview_usd_per_row: round(book.prices.preview),
+    ...(people ? { preview_usd_per_row: round(book.prices.preview) } : {}),
     email_usd_per_valid_email: round(book.prices.email_find),
-    phone_usd_per_found_phone: round(book.prices.phone_find),
+    ...(people ? { phone_usd_per_found_phone: round(book.prices.phone_find) } : {}),
     ...(total != null && total > 0
       ? { all_matches_would_cost_usd: estimate(book, searchOp, total), all_matches_rows: total }
       : {}),
