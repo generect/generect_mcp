@@ -2354,3 +2354,73 @@ test('answers that are not errors pass the client schema check: refusals, guards
   }
   assert.deepEqual(rejected, []);
 });
+
+// ---------------------------------------------------------------------------
+// Refusals by `code` (PRO-2526)
+// ---------------------------------------------------------------------------
+// The API's error handler puts newer refusal reasons in `code` and a readable
+// `message` beside `detail` (403 leads_off, account_suspended, API-key refusals).
+// Until 0.16.0 only `error` was read, so these reached the model as a bare 403.
+
+test('a 403 leads_off on any people tool becomes plain words and a next step, nothing charged', async () => {
+  const message =
+    'People data is not available on this account. You can search and enrich companies, and find or verify a work email from a first name, a last name and a company domain.';
+  const refusal = {
+    status: 403,
+    body: { status: 'error', status_code: 403, detail: message, code: 'leads_off', message },
+  };
+  const { tools } = harness([
+    TIER_ROUTE,
+    { match: /search\/database\/leads\/$/, ...refusal },
+    { match: /enrich\/database\/lead\//, ...refusal },
+    { match: /phone\/find/, ...refusal },
+    { match: /profile\/resolve/, ...refusal },
+    { match: /preview\/leads/, ...refusal },
+  ]);
+  for (const [tool, args] of [
+    ['search_leads', { job_titles: ['CEO'], detail: 'thin' }],
+    ['enrich_lead', { id: '1' }],
+    ['find_phone', { lead_id: '1' }],
+    ['normalize_profile_url', { url: 'https://www.linkedin.com/in/x/' }],
+    ['preview_leads', { job_titles: ['CEO'] }],
+  ] as const) {
+    const res: any = await tools[tool](args, EXTRA);
+    assert.equal(res.isError, true, tool);
+    const r = out(res);
+    assert.equal(r.status, 403, tool);
+    assert.equal(r.code, 'leads_off', tool);
+    assert.equal(r.reason, 'leads_off', tool);
+    assert.equal(r.message, message, tool);
+    assert.match(r.next_step, /search_companies/, tool);
+    assert.match(r.next_step, /generate_email from first_name, last_name and the company domain/, tool);
+    assert.equal(r.cost.amount_charged_usd, 0, tool);
+    // Google Connected Apps reads only the text: the same JSON must be there.
+    assert.equal(JSON.parse(res.content[0].text).code, 'leads_off', tool);
+  }
+});
+
+test('another refusal keeps its shape and now carries the API code and message', async () => {
+  const { tools } = harness([
+    TIER_ROUTE,
+    {
+      match: /search\/database\/companies\/$/,
+      status: 403,
+      body: {
+        status: 'error',
+        status_code: 403,
+        detail: 'This account is suspended.',
+        code: 'account_suspended',
+        message: 'This account is suspended.',
+      },
+    },
+  ]);
+  const res: any = await tools.search_companies({ industries: ['Software Development'], detail: 'thin' }, EXTRA);
+  assert.equal(res.isError, true);
+  const r = out(res);
+  assert.equal(r.error, 'Generect API responded with 403');
+  assert.equal(r.detail, 'This account is suspended.');
+  assert.equal(r.code, 'account_suspended');
+  assert.equal(r.reason, 'account_suspended');
+  assert.equal(r.message, 'This account is suspended.');
+  assert.equal(r.next_step, undefined, 'no leads_off advice for a different refusal');
+});
