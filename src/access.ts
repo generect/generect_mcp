@@ -191,8 +191,15 @@ export type AccountAccess = ReturnType<typeof createAccountAccess>;
 
 export const DESCRIPTION_SEARCH_PATH = '/api/v1/search/ai/companies/';
 
-/** Listed only to an account the API opened them for. */
-export const CHOSEN_ACCOUNT_TOOLS: ReadonlySet<string> = new Set(['find_companies_by_description']);
+/**
+ * Listed only to an account the API opened them for.
+ *
+ * The name was measured (22.12.2026) on 16 requests that describe companies in words, by the tool an
+ * agent calls first: `ai_company_search` was right every time on a small and on a large model. Named
+ * `find_companies_by_description`, with the same description, the small one went to count_companies
+ * once in six.
+ */
+export const CHOSEN_ACCOUNT_TOOLS: ReadonlySet<string> = new Set(['ai_company_search']);
 
 /**
  * "Is the company search by description open for this credential?" The search itself is

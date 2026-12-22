@@ -115,7 +115,7 @@ export const PARAMS_KEPT: Readonly<Record<string, readonly string[]>> = {
   count_companies: [...COMPANY_FILTERS, ...PAGING, ...SPEND],
   search_companies: [...COMPANY_FILTERS, ...PAGING, ...SPEND],
   // never `query` or `filters`: the person's own words
-  find_companies_by_description: ['limit_by', 'offset_by', 'check_websites', 'timeout_ms'],
+  ai_company_search: ['limit_by', 'offset_by', 'check_websites', 'timeout_ms'],
   get_balance: ['include_transactions', 'include_prices', 'include_usage', 'include_token_analytics', 'timeout_ms'],
   health: ['check_credential', 'timeout_ms'],
   get_bulk_job: ['job_type', 'wait_seconds', 'timeout_ms'],
@@ -203,7 +203,7 @@ const TOOL_JOB: Readonly<Record<string, string>> = {
   search_leads: 'pull people for an audience',
   count_companies: 'size a list of companies',
   search_companies: 'pull companies for a list',
-  find_companies_by_description: 'find companies by a description',
+  ai_company_search: 'find companies by a description',
   enrich_company: "get a company's full profile",
   enrich_lead: "get a person's full profile",
   get_lead_by_url: "get a person's profile from a link",
