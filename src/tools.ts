@@ -22,7 +22,13 @@ import {
 import { TOOL_META, TOOL_ORDER } from './tool-meta.js';
 import { registerResources } from './resources.js';
 import { registerPrompts } from './prompts.js';
-import { createAccountAccess, LEADS_OFF_CODE, LEADS_OFF_MESSAGE } from './access.js';
+import {
+  createAccountAccess,
+  createDescriptionSearchAccess,
+  DESCRIPTION_SEARCH_PATH,
+  LEADS_OFF_CODE,
+  LEADS_OFF_MESSAGE,
+} from './access.js';
 import { installAccountView } from './account-view.js';
 import {
   checkVocabulary,
@@ -951,6 +957,44 @@ function compactCompany(company: any) {
   };
 }
 
+// find_companies_by_description: the API checks at most 25 companies in a call.
+const MAX_DESCRIBED = 25;
+const DEFAULT_DESCRIBED = 10;
+
+/** A company with what its website said about the description; `check` is absent when it was not checked. */
+function describedCompany(company: any, check: any) {
+  return {
+    ...compactCompany(company),
+    ...(check
+      ? {
+          verdict: check.verdict ?? null,
+          probability: check.probability ?? null,
+          line: check.line || null,
+          quote: check.quote || null,
+          quote_in_english: check.english || null,
+          source_url: check.source_url ?? null,
+          ...(check.size ? { size_on_website: check.size } : {}),
+        }
+      : {}),
+  };
+}
+
+/** Matches first, then the unclear ones, the ones that do not fit last. The sort keeps the API's order among equals. */
+function likelihood(company: { verdict?: string; probability?: number | null }): number {
+  const group = ({ match: 3, unsure: 2, no: 0 } as Record<string, number>)[company.verdict ?? ''] ?? 1;
+  return group + (company.probability ?? 0) / 2;
+}
+
+/** What the search and its check charged together, as the API reports it. */
+function chargedBy(...answers: any[]) {
+  const amounts = answers.map(answer => answer?.meta?.amount_charged).filter(amount => typeof amount === 'number');
+  return {
+    operation: 'find_companies_by_description',
+    amount_charged_usd: amounts.length ? round(amounts.reduce((sum, amount) => sum + amount, 0)) : null,
+    billed: 'as the API reports for the search and the website check',
+  };
+}
+
 // Identity-only record from POST /profile/resolve/. Drops the two signed CDN
 // photo URLs (long, and they expire) and the fields that duplicate others
 // (`sales_id` === `id`, `unformatted_full_name` === `full_name`). `compact:
@@ -1762,6 +1806,117 @@ export function registerTools(server: McpServer, fetcher: Fetcher, apiBase: stri
           ...peopleDataFlag(await noPeople),
         });
       } catch (err: unknown) {
+        return apiError(err);
+      }
+    },
+  );
+
+  // 5b. find_companies_by_description (PVP-20, listed only to chosen accounts: src/access.ts)
+  loggedTool(
+    registrar,
+    'find_companies_by_description',
+    'Companies described in plain words, in any language: what they do, where they are, how big they are. For example "small companies in France that make cheese". The text is split into exact filters and a description, and each company found is then opened on its own website: `verdict` (match, unsure, no, unknown) with a `probability` from 0 to 1, a line about it and the sentence of the website that shows it, with a translation. The likeliest come first. A check of 10 websites usually takes 3 to 15 seconds, at most 45. `filters` in the answer is what the text was read as. search_companies takes exact filters instead of a description. `cost` says what the call charged.',
+    {
+      query: z.string().min(1).max(2000).describe('The companies wanted, in plain words.'),
+      limit_by: z
+        .number()
+        .int()
+        .min(1)
+        .max(MAX_DESCRIBED)
+        .describe(`Companies to return and check in this call (1 to ${MAX_DESCRIBED}, default ${DEFAULT_DESCRIBED}).`)
+        .optional(),
+      offset_by: z.number().int().min(0).describe('Where the page starts; next_page_args carries it.').optional(),
+      filters: z
+        .record(z.string(), z.unknown())
+        .describe(
+          'Exact filters used as given instead of the ones read from the query: `filters` of an answer, changed.',
+        )
+        .optional(),
+      check_websites: z
+        .boolean()
+        .describe('Whether each company is checked on its website. Default true; false is faster and has no verdicts.')
+        .optional(),
+      timeout_ms: PAGING.timeout_ms,
+    },
+    async (args, extra) => {
+      try {
+        const Authorization = await resolveAuthHeader(extra);
+        const headers = apiHeaders(Authorization);
+        const limit = args?.limit_by ?? DEFAULT_DESCRIBED;
+        const offset = args?.offset_by ?? 0;
+        const post = (path: string, body: unknown) =>
+          callApi(
+            fetcher,
+            `${apiBase}${DESCRIPTION_SEARCH_PATH}${path}`,
+            { method: 'POST', headers, body: JSON.stringify(body) },
+            timeoutOf(args),
+          );
+
+        return await withProgress(extra, 'find_companies_by_description', async () => {
+          const found = await post('', {
+            query: args.query,
+            limit_by: limit,
+            offset_by: offset,
+            ...(args?.filters ? { filters: args.filters } : {}),
+          });
+          const data = found?.data ?? {};
+          const companies: any[] = Array.isArray(data.companies) ? data.companies : [];
+
+          // The companies are found by now: a check that fails leaves them without verdicts.
+          let checked: any = null;
+          let notChecked: string | undefined;
+          if (args?.check_websites !== false && companies.length > 0) {
+            try {
+              checked = await post(`${encodeURIComponent(data.request_id)}/check/`, {
+                company_ids: companies.map(company => company.id),
+              });
+            } catch (err: any) {
+              // 404: the API has the search and not the check yet.
+              notChecked =
+                typeof err?.detail === 'string' && err.status !== 404
+                  ? err.detail
+                  : 'The companies could not be checked on their websites.';
+            }
+          }
+          const checks = new Map<string, any>((checked?.data ?? []).map((row: any) => [String(row.company_id), row]));
+          return result({
+            request_id: data.request_id,
+            status: data.status,
+            ...(data.message ? { message: data.message } : {}),
+            returned: companies.length,
+            cost: chargedBy(found, checked),
+            companies: companies
+              .map(company => describedCompany(company, checks.get(String(company.id))))
+              .sort((a, b) => likelihood(b) - likelihood(a)),
+            filters: data.filters,
+            ...(data.not_applied?.length ? { not_applied: data.not_applied } : {}),
+            ...(data.warnings?.length ? { warnings: data.warnings } : {}),
+            ...(notChecked ? { not_checked: notChecked } : {}),
+            ...(data.has_more
+              ? {
+                  next_page_args: {
+                    query: args.query,
+                    limit_by: limit,
+                    offset_by: offset + limit,
+                    ...(args?.filters ? { filters: args.filters } : {}),
+                    ...(args?.check_websites === false ? { check_websites: false } : {}),
+                  },
+                }
+              : {}),
+          });
+        });
+      } catch (err: any) {
+        // The API's 404 here is not "nothing found": the search is not open for this account.
+        if (err?.status === 404) {
+          return {
+            ...result({
+              error: 'The company search by description is not available on this account.',
+              status: 404,
+              next_step: 'Nothing was charged. search_companies finds companies by industry, size, location and type.',
+            }),
+            isError: true,
+          } as any;
+        }
         return apiError(err);
       }
     },
@@ -2673,17 +2828,18 @@ export function registerTools(server: McpServer, fetcher: Fetcher, apiBase: stri
   // What each account lists (PRO-2526): one free users/me per credential, cached.
   // A credential that cannot be read, or an API that does not answer, keeps the
   // full list; the API refuses people calls on its own (403 leads_off).
-  installAccountView(
-    server,
-    async ctx => {
-      try {
-        return await access.leadsOff(await resolveAuthHeader(ctx));
-      } catch {
-        return null;
-      }
-    },
-    { generate_email: GENERATE_EMAIL_LEADS_OFF, start_bulk_job: START_BULK_JOB_LEADS_OFF },
-  );
+  const descriptionSearch = createDescriptionSearchAccess(fetcher, apiBase);
+  const askFor = (ask: (authorization: string) => Promise<boolean | null>) => async (ctx: unknown) => {
+    try {
+      return await ask(await resolveAuthHeader(ctx));
+    } catch {
+      return null;
+    }
+  };
+  installAccountView(server, askFor(access.leadsOff), askFor(descriptionSearch.isOpen), {
+    generate_email: GENERATE_EMAIL_LEADS_OFF,
+    start_bulk_job: START_BULK_JOB_LEADS_OFF,
+  });
 }
 
 /**

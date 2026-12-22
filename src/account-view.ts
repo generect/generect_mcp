@@ -1,5 +1,5 @@
 import type { McpServer } from '@modelcontextprotocol/server';
-import { PEOPLE_PROMPTS, PEOPLE_TOOLS } from './access.js';
+import { CHOSEN_ACCOUNT_TOOLS, PEOPLE_PROMPTS, PEOPLE_TOOLS } from './access.js';
 
 // ---------------------------------------------------------------------------
 // The tool and prompt lists an account without people data sees (PRO-2526)
@@ -63,7 +63,8 @@ export function narrowToolsForLeadsOff(tools: any[], texts: LeadsOffTexts): any[
             props.items.description =
               'Max 50. email_find: {first_name, last_name, domain}. enrich_companies: {id} | {linkedin_url} | {domain} | {name}.';
           }
-          if (props.mode) props.mode.description = 'enrich_companies only: cached (cheaper) or live. Default "database".';
+          if (props.mode)
+            props.mode.description = 'enrich_companies only: cached (cheaper) or live. Default "database".';
           return t;
         }
         case 'get_bulk_job': {
@@ -91,27 +92,35 @@ export function narrowPromptsForLeadsOff(prompts: any[]): any[] {
 /**
  * Wraps the SDK's own tools/list and prompts/list handlers: the SDK builds the
  * full list as always, and an account `leadsOffFor(ctx)` answers true for gets
- * the narrowed one. null (unknown) and false keep the full list. A server double
- * without the SDK internals (tests) is left alone.
+ * the narrowed one. null (unknown) and false keep the full list. The tools for
+ * chosen accounts are the other way round: listed only when `hasDescriptionSearch(ctx)`
+ * is true (PVP-20). A server double without the SDK internals (tests) is left alone.
  */
 export function installAccountView(
   server: McpServer,
   leadsOffFor: (ctx: unknown) => Promise<boolean | null>,
+  hasDescriptionSearch: (ctx: unknown) => Promise<boolean | null>,
   texts: LeadsOffTexts,
 ): void {
   const low: any = (server as any)?.server;
   if (!low || typeof low._getRequestHandler !== 'function' || typeof low.setRequestHandler !== 'function') return;
 
-  const wrap = (method: 'tools/list' | 'prompts/list', narrow: (result: any) => any) => {
+  const wrap = (method: 'tools/list' | 'prompts/list', view: (listed: any, ctx: unknown) => Promise<any>) => {
     const inner = low._getRequestHandler(method);
     if (typeof inner !== 'function') return;
-    low.setRequestHandler(method, async (request: any, ctx: any) => {
-      const listed = await inner(request, ctx);
-      if ((await leadsOffFor(ctx)) !== true) return listed;
-      return narrow(listed);
-    });
+    low.setRequestHandler(method, async (request: any, ctx: any) => view(await inner(request, ctx), ctx));
   };
 
-  wrap('tools/list', listed => ({ ...listed, tools: narrowToolsForLeadsOff(listed?.tools ?? [], texts) }));
-  wrap('prompts/list', listed => ({ ...listed, prompts: narrowPromptsForLeadsOff(listed?.prompts ?? []) }));
+  wrap('tools/list', async (listed, ctx) => {
+    const [leadsOff, chosen] = await Promise.all([leadsOffFor(ctx), hasDescriptionSearch(ctx)]);
+    let tools: any[] = listed?.tools ?? [];
+    if (chosen !== true) tools = tools.filter(tool => !CHOSEN_ACCOUNT_TOOLS.has(tool?.name));
+    if (leadsOff === true) tools = narrowToolsForLeadsOff(tools, texts);
+    return { ...listed, tools };
+  });
+  wrap('prompts/list', async (listed, ctx) =>
+    (await leadsOffFor(ctx)) === true
+      ? { ...listed, prompts: narrowPromptsForLeadsOff(listed?.prompts ?? []) }
+      : listed,
+  );
 }

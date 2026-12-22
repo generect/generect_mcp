@@ -54,8 +54,8 @@ export interface AccessOptions {
 }
 
 interface Entry {
-  /** true: no people data; false: people data; null: unknown (lookup failed). */
-  leadsOff: boolean | null;
+  /** The account's yes or no; null: unknown (lookup failed). */
+  answer: boolean | null;
   until: number;
 }
 
@@ -65,8 +65,8 @@ const PEPPER = randomBytes(32);
 const cache = new Map<string, Entry>();
 const pending = new Map<string, Promise<boolean | null>>();
 
-function cacheKey(apiBase: string, authorization: string): string {
-  return createHmac('sha256', PEPPER).update(`${apiBase}\n${authorization}`).digest('hex');
+function cacheKey(question: string, apiBase: string, authorization: string): string {
+  return createHmac('sha256', PEPPER).update(`${question}\n${apiBase}\n${authorization}`).digest('hex');
 }
 
 /** Test seam: forget every cached answer. */
@@ -88,7 +88,8 @@ function logAccess(data: Record<string, unknown>) {
 export function leadsOffFromMe(body: unknown): boolean | null {
   if (!body || typeof body !== 'object') return null;
   const me = body as Record<string, any>;
-  const value = 'leads_off' in me ? me.leads_off : me.data && typeof me.data === 'object' ? me.data.leads_off : undefined;
+  const value =
+    'leads_off' in me ? me.leads_off : me.data && typeof me.data === 'object' ? me.data.leads_off : undefined;
   if (typeof value === 'boolean') return value;
   // The API leaves the key out while its flag (pro-2499) is off: nobody is covered then.
   if (value === undefined && (typeof me.email === 'string' || typeof me.id !== 'undefined')) return false;
@@ -96,11 +97,18 @@ export function leadsOffFromMe(body: unknown): boolean | null {
 }
 
 /**
- * Answers "does this credential get no people data?" with true, false, or null
- * (unknown). One free `GET /api/auth/users/me/` per credential per `ttlMs`;
- * concurrent lists for the same credential share one lookup.
+ * One free GET per credential per `ttlMs` that answers a yes/no question about its
+ * account with true, false, or null (unknown). Concurrent lists for the same
+ * credential share one lookup.
  */
-export function createAccountAccess(fetcher: Fetcher, apiBase: string, options: AccessOptions = {}) {
+function createQuestion(
+  field: string,
+  path: string,
+  read: (res: Response) => Promise<boolean | null>,
+  fetcher: Fetcher,
+  apiBase: string,
+  options: AccessOptions,
+) {
   const ttlMs = options.ttlMs ?? 5 * 60 * 1000;
   const missTtlMs = options.missTtlMs ?? 30 * 1000;
   const timeoutMs = options.timeoutMs ?? 3000;
@@ -112,7 +120,7 @@ export function createAccountAccess(fetcher: Fetcher, apiBase: string, options: 
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     const started = Date.now();
     try {
-      const res = await fetcher(`${apiBase}/api/auth/users/me/`, {
+      const res = await fetcher(`${apiBase}${path}`, {
         method: 'GET',
         headers: {
           Authorization: authorization,
@@ -121,15 +129,11 @@ export function createAccountAccess(fetcher: Fetcher, apiBase: string, options: 
         },
         signal: controller.signal,
       });
-      if (!res.ok) {
-        logAccess({ status: res.status, leads_off: null, ms: Date.now() - started });
-        return null;
-      }
-      const leadsOff = leadsOffFromMe(await res.json());
-      logAccess({ status: res.status, leads_off: leadsOff, ms: Date.now() - started });
-      return leadsOff;
+      const answer = await read(res);
+      logAccess({ status: res.status, [field]: answer, ms: Date.now() - started });
+      return answer;
     } catch (err) {
-      logAccess({ status: null, leads_off: null, ms: Date.now() - started, error: String(err) });
+      logAccess({ status: null, [field]: null, ms: Date.now() - started, error: String(err) });
       return null;
     } finally {
       clearTimeout(timer);
@@ -137,11 +141,11 @@ export function createAccountAccess(fetcher: Fetcher, apiBase: string, options: 
   }
 
   /** Looks the credential up (cached). Never throws. */
-  async function leadsOff(authorization: string): Promise<boolean | null> {
+  async function ask(authorization: string): Promise<boolean | null> {
     if (!authorization) return null;
-    const key = cacheKey(apiBase, authorization);
+    const key = cacheKey(field, apiBase, authorization);
     const hit = cache.get(key);
-    if (hit && hit.until > now()) return hit.leadsOff;
+    if (hit && hit.until > now()) return hit.answer;
     let inflight = pending.get(key);
     if (!inflight) {
       inflight = lookup(authorization).finally(() => pending.delete(key));
@@ -149,18 +153,59 @@ export function createAccountAccess(fetcher: Fetcher, apiBase: string, options: 
     }
     const answer = await inflight;
     if (cache.size >= maxEntries) cache.delete(cache.keys().next().value as string);
-    cache.set(key, { leadsOff: answer, until: now() + (answer === null ? missTtlMs : ttlMs) });
+    cache.set(key, { answer, until: now() + (answer === null ? missTtlMs : ttlMs) });
     return answer;
   }
 
   /** The cached answer only, without asking the API: null when nothing fresh is cached. */
   function peek(authorization: string): boolean | null {
     if (!authorization) return null;
-    const hit = cache.get(cacheKey(apiBase, authorization));
-    return hit && hit.until > now() ? hit.leadsOff : null;
+    const hit = cache.get(cacheKey(field, apiBase, authorization));
+    return hit && hit.until > now() ? hit.answer : null;
   }
 
-  return { leadsOff, peek };
+  return { ask, peek };
+}
+
+/** "Does this credential get no people data?", from `GET /api/auth/users/me/`. */
+export function createAccountAccess(fetcher: Fetcher, apiBase: string, options: AccessOptions = {}) {
+  const { ask, peek } = createQuestion(
+    'leads_off',
+    '/api/auth/users/me/',
+    async res => (res.ok ? leadsOffFromMe(await res.json()) : null),
+    fetcher,
+    apiBase,
+    options,
+  );
+  return { leadsOff: ask, peek };
 }
 
 export type AccountAccess = ReturnType<typeof createAccountAccess>;
+
+// ---------------------------------------------------------------------------
+// Tools for chosen accounts (PVP-20)
+// ---------------------------------------------------------------------------
+// The API opens the company search by description account by account and answers 404
+// to everybody else. The tool is listed only to an account that has it, and unlike
+// the people tools an unknown answer hides it.
+
+export const DESCRIPTION_SEARCH_PATH = '/api/v1/search/ai/companies/';
+
+/** Listed only to an account the API opened them for. */
+export const CHOSEN_ACCOUNT_TOOLS: ReadonlySet<string> = new Set(['find_companies_by_description']);
+
+/**
+ * "Is the company search by description open for this credential?" The search itself is
+ * a POST, so a GET searches and costs nothing: 405 to an account that has it, 404 to the rest.
+ */
+export function createDescriptionSearchAccess(fetcher: Fetcher, apiBase: string, options: AccessOptions = {}) {
+  const { ask } = createQuestion(
+    'description_search',
+    DESCRIPTION_SEARCH_PATH,
+    async res => (res.status === 405 ? true : res.status === 404 ? false : null),
+    fetcher,
+    apiBase,
+    options,
+  );
+  return { isOpen: ask };
+}

@@ -10,6 +10,7 @@ import { createMcpServer } from '../src/mcp-server.ts';
 import { ctxWith } from './helpers-ctx.ts';
 import { resetPriceBookCache, listPrice, type Operation } from '../src/pricing.ts';
 import { TOOL_META, TOOL_ORDER } from '../src/tool-meta.ts';
+import { DESCRIPTION_SEARCH_PATH } from '../src/access.ts';
 
 // A client checks every successful result against the JSON Schema that tools/list publishes, and
 // that schema has additionalProperties: false on every object, nested ones included. A key the
@@ -20,7 +21,11 @@ import { TOOL_META, TOOL_ORDER } from '../src/tool-meta.ts';
 let publishedOutputSchemas: Promise<Map<string, any>> | undefined;
 async function clientRejects(name: string, structuredContent: unknown): Promise<string | null> {
   publishedOutputSchemas ??= (async () => {
-    const server = createMcpServer(fetch, 'https://api.example.test', '');
+    // An account that has everything: the people data (users/me fails, so the list stays whole)
+    // and the company search by description (a GET is answered 405).
+    const api = (async (url: string) =>
+      new Response('{}', { status: String(url).endsWith(DESCRIPTION_SEARCH_PATH) ? 405 : 500 })) as unknown as typeof fetch;
+    const server = createMcpServer(api, 'https://api.example.test', 'k');
     const [a, b] = InMemoryTransport.createLinkedPair();
     await server.connect(a);
     const client = new Client({ name: 'output-schema-test', version: '0' });
@@ -1225,6 +1230,7 @@ test("every successful payload validates against the tool's own output schema", 
     preview_leads: { job_titles: ['CEO'] },
     search_leads: { job_titles: ['CEO'] },
     search_companies: { industries: ['Software Development'] },
+    find_companies_by_description: { query: 'cheese makers in France' },
     normalize_profile_url: { url: 'https://www.linkedin.com/in/ACwAAA1' },
     resolve_profile: { url: 'https://www.linkedin.com/in/ACwAAA1' },
     enrich_lead: { id: 'ACwAAA1' },
