@@ -226,6 +226,26 @@ export const TOOL_META: Record<string, ToolMeta> = {
     annotations: PAID,
     outputSchema: SEARCH_OUTPUT,
   },
+  // PAID though it charges nothing yet: the API sets the price, and a tool that may
+  // start to charge must already be one the host asks about.
+  find_companies_by_description: {
+    title: 'Find companies by a description',
+    annotations: PAID,
+    outputSchema: {
+      ...COMMON,
+      request_id: z.string().optional(),
+      // ok | degraded (less precise) | declined (not a company search, see message)
+      status: z.string().optional(),
+      message: z.string().optional(),
+      returned: z.number().optional(),
+      companies: z.any().optional(),
+      filters: z.any().optional(),
+      not_applied: z.any().optional(),
+      warnings: z.any().optional(),
+      not_checked: z.string().optional(),
+      next_page_args: z.any().optional(),
+    },
+  },
   preview_leads: {
     title: 'Preview leads (cheapest paid look)',
     annotations: PAID,
@@ -309,6 +329,7 @@ export const TOOL_ORDER: readonly string[] = [
   'preview_leads',
   'search_leads',
   'search_companies',
+  'find_companies_by_description',
   'normalize_profile_url',
   'enrich_lead',
   'enrich_company',

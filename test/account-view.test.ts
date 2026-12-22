@@ -17,6 +17,7 @@ import {
   resetAccountAccessCache,
 } from '../src/access.ts';
 import { narrowToolsForLeadsOff } from '../src/account-view.ts';
+import { LISTED_TOOLS } from './helpers.ts';
 
 // PRO-2526: since 19.12.2026 an account outside the paid-2026-11 freeze gets no
 // people data (api_parser PRO-2499). An MCP host cannot grey a tool out, so the
@@ -24,9 +25,9 @@ import { narrowToolsForLeadsOff } from '../src/account-view.ts';
 // people tools only to an account that has them. Three cases, on the production
 // Express app in both protocol eras, and on a stdio-style server with the key
 // from the environment:
-//   leads_off true  -> 14 tools, generate_email by name and domain only, bulk jobs for emails and companies;
-//   leads_off false -> all 22;
-//   users/me fails  -> all 22 (the API still refuses people calls with 403 leads_off).
+//   leads_off true  -> no people tools, generate_email by name and domain only, bulk jobs for emails and companies;
+//   leads_off false -> all of them;
+//   users/me fails  -> all of them (the API still refuses people calls with 403 leads_off).
 
 const ME: Record<string, { status: number; body?: unknown; throws?: boolean }> = {
   covered: { status: 200, body: { id: 1, email: 'new@covered.test', leads_off: true } },
@@ -124,7 +125,7 @@ for (const [era, mode] of [
     try {
       const { tools } = await client.listTools();
       const names = tools.map(t => t.name);
-      assert.equal(names.length, TOOL_ORDER.length - PEOPLE_TOOLS.size, JSON.stringify(names));
+      assert.equal(names.length, LISTED_TOOLS.length - PEOPLE_TOOLS.size, JSON.stringify(names));
       for (const p of PEOPLE) assert.ok(!names.includes(p), `${p} must not be listed`);
       for (const kept of ['count_companies', 'search_companies', 'enrich_company', 'generate_email', 'validate_email'])
         assert.ok(names.includes(kept), `${kept} stays`);
@@ -222,7 +223,7 @@ for (const [era, mode] of [
     const client = await connect(mode as any, `open-${era}`);
     try {
       const { tools } = await client.listTools();
-      assert.equal(tools.length, TOOL_ORDER.length);
+      assert.equal(tools.length, LISTED_TOOLS.length);
       const ge: any = tools.find(t => t.name === 'generate_email');
       assert.ok(ge.inputSchema.properties.lead_id && ge.inputSchema.properties.linkedin_url);
       const bulk: any = tools.find(t => t.name === 'start_bulk_job');
@@ -278,7 +279,7 @@ for (const [era, mode] of [
     test(`${era}: users/me ${kind === 'flagoff' ? 'without leads_off (flag off)' : kind === 'broken' ? 'answering 500' : 'unreachable'} lists every tool`, async () => {
       const client = await connect(mode as any, `${kind}-${era}`);
       try {
-        assert.equal((await client.listTools()).tools.length, TOOL_ORDER.length);
+        assert.equal((await client.listTools()).tools.length, LISTED_TOOLS.length);
         const count: any = await client.callTool({
           name: 'count_companies',
           arguments: { industries: ['Software Development'] },
@@ -294,9 +295,9 @@ for (const [era, mode] of [
 
 test('stdio: the key from the environment decides the list', async () => {
   for (const [key, expected] of [
-    ['covered-stdio', TOOL_ORDER.length - PEOPLE_TOOLS.size],
-    ['open-stdio', TOOL_ORDER.length],
-    ['broken-stdio', TOOL_ORDER.length],
+    ['covered-stdio', LISTED_TOOLS.length - PEOPLE_TOOLS.size],
+    ['open-stdio', LISTED_TOOLS.length],
+    ['broken-stdio', LISTED_TOOLS.length],
   ] as const) {
     resetAccountAccessCache();
     seen.length = 0;

@@ -6,7 +6,8 @@ import { createMcpHandler } from '@modelcontextprotocol/server';
 import { createMcpServer } from '../src/mcp-server.ts';
 import { resetPriceBookCache } from '../src/pricing.ts';
 import { TOOL_META, TOOL_ORDER } from '../src/tool-meta.ts';
-import { PEOPLE_TOOLS, resetAccountAccessCache } from '../src/access.ts';
+import { DESCRIPTION_SEARCH_PATH, PEOPLE_TOOLS, resetAccountAccessCache } from '../src/access.ts';
+import { LISTED_TOOLS } from './helpers.ts';
 
 // What the Claude directory portal (claude.ai/directory/manage, step "Tools")
 // reads from the live tools/list, checked on the same output. On 09.11.2026 it
@@ -17,13 +18,16 @@ import { PEOPLE_TOOLS, resetAccountAccessCache } from '../src/access.ts';
 // Since 0.16.0 an account without people data gets its own, shorter list (PRO-2526,
 // src/account-view.ts). The portal reads whichever list the reviewer's account gets,
 // so every check below runs on both.
-type View = 'all' | 'leads_off';
+// `chosen`: the API also opened the company search by description for the account (PVP-20).
+type View = 'all' | 'leads_off' | 'chosen';
 
 function handler(view: View) {
   resetPriceBookCache();
   resetAccountAccessCache();
-  const api = (async (url: string) =>
-    new Response(
+  const api = (async (url: string, init?: RequestInit) => {
+    if (String(url).endsWith(DESCRIPTION_SEARCH_PATH) && init?.method === 'GET')
+      return new Response('{}', { status: view === 'chosen' ? 405 : 404 });
+    return new Response(
       JSON.stringify(
         /\/api\/auth\/users\/me\/$/.test(String(url))
           ? { id: 1, email: 'reviewer@example.test', leads_off: view === 'leads_off' }
@@ -33,7 +37,8 @@ function handler(view: View) {
         status: 200,
         headers: { 'content-type': 'application/json' },
       },
-    )) as unknown as typeof fetch;
+    );
+  }) as unknown as typeof fetch;
   return createMcpHandler(() => createMcpServer(api, 'https://api.test', ''));
 }
 
@@ -67,10 +72,16 @@ for (const [era, mode, view] of [
   ['2025-11-25', 'legacy', 'all'],
   ['2026-07-28, no people data', { pin: '2026-07-28' }, 'leads_off'],
   ['2025-11-25, no people data', 'legacy', 'leads_off'],
+  ['2026-07-28, chosen account', { pin: '2026-07-28' }, 'chosen'],
 ] as const) {
   test(`directory portal (${era}): every tool carries annotations.title`, async () => {
     const tools = await listTools(mode as any, view);
-    assert.equal(tools.length, view === 'all' ? TOOL_ORDER.length : TOOL_ORDER.length - PEOPLE_TOOLS.size);
+    const expected = {
+      all: LISTED_TOOLS.length,
+      leads_off: LISTED_TOOLS.length - PEOPLE_TOOLS.size,
+      chosen: TOOL_ORDER.length,
+    };
+    assert.equal(tools.length, expected[view]);
     for (const t of tools) {
       assert.equal(
         t.annotations?.title,

@@ -6,6 +6,7 @@ import { createMcpHandler } from '@modelcontextprotocol/server';
 import { createMcpServer, ACCOUNT_LIST_CACHE } from '../src/mcp-server.ts';
 import { resetPriceBookCache } from '../src/pricing.ts';
 import { TOOL_ORDER } from '../src/tool-meta.ts';
+import { LISTED_TOOLS } from './helpers.ts';
 
 // The same server factory production uses, behind the SDK's HTTP entry, driven by
 // the SDK's own client in both protocol eras. What must hold in each:
@@ -60,9 +61,9 @@ for (const [era, mode, expected] of [
       assert.equal(negotiated(client), expected);
       const listed = await client.listTools();
       const names = listed.tools.map(t => t.name);
-      assert.equal(names.length, TOOL_ORDER.length);
+      assert.equal(names.length, LISTED_TOOLS.length);
       assert.deepEqual(
-        names.slice(0, TOOL_ORDER.length),
+        names.slice(0, LISTED_TOOLS.length),
         TOOL_ORDER.filter(n => names.includes(n)),
       );
 
