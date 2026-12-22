@@ -957,7 +957,7 @@ function compactCompany(company: any) {
   };
 }
 
-// find_companies_by_description: the API checks at most 25 companies in a call.
+// ai_company_search: the API checks at most 25 companies in a call.
 const MAX_DESCRIBED = 25;
 const DEFAULT_DESCRIBED = 10;
 
@@ -989,7 +989,7 @@ function likelihood(company: { verdict?: string; probability?: number | null }):
 function chargedBy(...answers: any[]) {
   const amounts = answers.map(answer => answer?.meta?.amount_charged).filter(amount => typeof amount === 'number');
   return {
-    operation: 'find_companies_by_description',
+    operation: 'ai_company_search',
     amount_charged_usd: amounts.length ? round(amounts.reduce((sum, amount) => sum + amount, 0)) : null,
     billed: 'as the API reports for the search and the website check',
   };
@@ -1811,11 +1811,11 @@ export function registerTools(server: McpServer, fetcher: Fetcher, apiBase: stri
     },
   );
 
-  // 5b. find_companies_by_description (PVP-20, listed only to chosen accounts: src/access.ts)
+  // 5b. ai_company_search (PVP-20, listed only to chosen accounts: src/access.ts)
   loggedTool(
     registrar,
-    'find_companies_by_description',
-    'Companies described in plain words, in any language: what they do, where they are, how big they are. For example "small companies in France that make cheese". The text is split into exact filters and a description, and each company found is then opened on its own website: `verdict` (match, unsure, no, unknown) with a `probability` from 0 to 1, a line about it and the sentence of the website that shows it, with a translation. The likeliest come first. A check of 10 websites usually takes 3 to 15 seconds, at most 45. `filters` in the answer is what the text was read as. search_companies takes exact filters instead of a description. `cost` says what the call charged.',
+    'ai_company_search',
+    'Companies found by what they do, make or sell, asked for in plain words in any language: "small companies in France that make cheese", "agencies that run cold outreach for SaaS", "who builds cargo bikes in Denmark". It covers the requests that search_companies cannot express, because no industry filter names the business: niches, specialties, potential customers of a product. Countries, sizes and years in the text become exact filters. Each company is then checked on its own website: `verdict` (match, unsure, no, unknown), `probability` from 0 to 1, a line about it and the sentence of the website that shows it, with a translation. The likeliest come first. A check of 10 websites usually takes 3 to 15 seconds, at most 45. `filters` in the answer is what the text was read as. `cost` says what the call charged.',
     {
       query: z.string().min(1).max(2000).describe('The companies wanted, in plain words.'),
       limit_by: z
@@ -1852,7 +1852,7 @@ export function registerTools(server: McpServer, fetcher: Fetcher, apiBase: stri
             timeoutOf(args),
           );
 
-        return await withProgress(extra, 'find_companies_by_description', async () => {
+        return await withProgress(extra, 'ai_company_search', async () => {
           const found = await post('', {
             query: args.query,
             limit_by: limit,

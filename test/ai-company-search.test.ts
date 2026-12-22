@@ -7,12 +7,12 @@ import { createApp } from '../src/app.ts';
 import { createDescriptionSearchAccess, DESCRIPTION_SEARCH_PATH, resetAccountAccessCache } from '../src/access.ts';
 import { LISTED_TOOLS } from './helpers.ts';
 
-// PVP-20: find_companies_by_description, on the production Express app. The API opens
+// PVP-20: ai_company_search, on the production Express app. The API opens
 // this search account by account, and only those accounts may see the tool. The key
 // names the account: open-… has it, covered-… has it and no people data, broken-…
 // gets a 500, the rest get the API's 404.
 
-const TOOL = 'find_companies_by_description';
+const TOOL = 'ai_company_search';
 const SEARCH = `https://api.generect.com${DESCRIPTION_SEARCH_PATH}`;
 
 const company = (id: string, name: string) => ({

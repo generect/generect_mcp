@@ -228,8 +228,8 @@ export const TOOL_META: Record<string, ToolMeta> = {
   },
   // PAID though it charges nothing yet: the API sets the price, and a tool that may
   // start to charge must already be one the host asks about.
-  find_companies_by_description: {
-    title: 'Find companies by a description',
+  ai_company_search: {
+    title: 'AI company search',
     annotations: PAID,
     outputSchema: {
       ...COMMON,
@@ -329,7 +329,7 @@ export const TOOL_ORDER: readonly string[] = [
   'preview_leads',
   'search_leads',
   'search_companies',
-  'find_companies_by_description',
+  'ai_company_search',
   'normalize_profile_url',
   'enrich_lead',
   'enrich_company',
