@@ -104,7 +104,16 @@ export function getKeyId(): string {
 // alongside) lets clients renew without re-authenticating. Configurable.
 export const ACCESS_TOKEN_TTL_SECONDS = Number(process.env.ACCESS_TOKEN_TTL_SECONDS || String(30 * 24 * 60 * 60));
 
-export async function generateAccessToken(apiToken: string, userId: string, clientId?: string): Promise<string> {
+// `ttlSeconds` overrides the default lifetime. Tokens from the JWT bearer grant
+// (ema.ts) come with no refresh token and must expire soon, because removing a
+// person from the customer's Claude organization ends their access only when
+// the token they already hold expires.
+export async function generateAccessToken(
+  apiToken: string,
+  userId: string,
+  clientId?: string,
+  ttlSeconds: number = ACCESS_TOKEN_TTL_SECONDS,
+): Promise<string> {
   const key = await getSigningKey();
   const encryptedToken = encryptApiToken(apiToken);
   const now = Math.floor(Date.now() / 1000);
@@ -117,7 +126,7 @@ export async function generateAccessToken(apiToken: string, userId: string, clie
   })
     .setProtectedHeader({ alg: publicKeyJwk.alg || 'HS256', kid: keyId || undefined })
     .setIssuedAt(now)
-    .setExpirationTime(now + ACCESS_TOKEN_TTL_SECONDS)
+    .setExpirationTime(now + ttlSeconds)
     .setJti(randomUUID())
     .setIssuer(getIssuer())
     .setAudience(getMcpEndpointUrl())
