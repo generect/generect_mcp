@@ -149,7 +149,8 @@ issuer URL (`https://identity.anthropic.com/issuers/<id>`) in the app
    → `jwks_uri` (cached per `Cache-Control`, refetched once per 30 s for an unknown
    `kid`; keys in the JWT header are never used), signature ES256/RS256 only, `typ`
    `oauth-id-jag+jwt`, `aud` = our `issuer` exactly, `client_id` claim = the request's,
-   `sub`, `exp`/`iat` with 60 s skew, `jti` once per issuer, and `resource` (request
+   `sub`, `exp`/`iat` with 60 s skew and at most 5 minutes apart (our bound, the guide
+   sets none; Claude's live 45 s), `jti` once per issuer, and `resource` (request
    parameter and claim) = this server's `/mcp` (`invalid_target` otherwise).
 4. `POST {GENERECT_API_BASE}/api/teams/ema/exchange/` `{assertion, client_id}` → the
    member's API key. The API verifies the assertion again (signature included),
@@ -157,15 +158,20 @@ issuer URL (`https://identity.anthropic.com/issuers/<id>`) in the app
    address or an inactive account. The service key alone gets nobody's key.
 5. The access token is the usual one, but lives one hour and comes with no refresh
    token: Claude trades a fresh assertion when it expires, and removing a person
-   from the Claude organization ends their access within that hour.
+   from the Claude organization ends their access within that hour. Removing them from
+   the Generect team, turning auto-connect off or removing the issuer there ends it at
+   once: the API switches off the key inside the token, and tool calls answer that the
+   key is not valid until the token expires.
 
 An issuer we cannot reach, or a Generect API that does not answer, is a 503
 `temporarily_unavailable`, not a refusal. The `jti` is spent once check 9 passes,
 as the guide orders the checks: a request refused after that (wrong `resource`,
 API down) needs a new assertion, which Claude signs for every exchange.
 
-A refusal is `{error, error_description}`; Claude shows the description in its
-**Test connection** panel. Every request logs one `ema_grant` line (outcome, `iss`,
+A refusal is `{error, error_description}`: `access_denied` when the assertion is valid
+but the person may not sign in (not a member, unverified email, inactive account),
+`invalid_target` for a wrong `resource`, `invalid_grant` for the rest. Claude shows the
+description in its **Test connection** panel. Every request logs one `ema_grant` line (outcome, `iss`,
 `client_id`, team, reason) with email addresses redacted.
 
 | Var | Default | Effect |

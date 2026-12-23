@@ -9,9 +9,11 @@
  * answer with the same kind of access token the interactive flow issues.
  *
  * Contract: https://claude.com/docs/connectors/building/enterprise-managed-auth
- * (fetched 2026-12-01). The ten checks below are that page's "Validate the
- * identity assertion", in its order, with its error codes: a failed resource
- * check is `invalid_target`, every other failure `invalid_grant`.
+ * (compared again 2026-12-23). The ten checks below are that page's "Validate
+ * the identity assertion", in its order, with its error codes: a failed resource
+ * check is `invalid_target`, every other failed check `invalid_grant`, and a
+ * valid assertion for a person who may not sign in is `access_denied` ("Find the
+ * user"; ID-JAG draft §4.4.3: a new assertion will not help).
  *
  * What this module does NOT decide is who the workspace and the user are.
  * Generect's workspace is a Team in the Generect API (api_parser `teams`), and
@@ -59,9 +61,14 @@ function positiveInt(raw: string | undefined, fallback: number): number {
 }
 
 const CLOCK_SKEW_SECONDS = 60;
+// The longest life (`exp - iat`) an assertion may claim. Claude's live 45
+// seconds; one that claims longer is not the short-lived proof this grant
+// relies on, and would hold its place in the replay store for as long. The
+// Generect API has the same bound (api_parser `teams/auto_connect.py`).
+export const MAX_ASSERTION_LIFETIME_SECONDS = 300;
 const ALLOWED_ALGS = ['ES256', 'RS256'];
 const GENERECT_API_BASE = () => process.env.GENERECT_API_BASE || 'https://api.generect.com';
-const BACKEND_TIMEOUT_MS = Number(process.env.MCP_UPSTREAM_TIMEOUT_MS || '15000');
+const BACKEND_TIMEOUT_MS = positiveInt(process.env.MCP_UPSTREAM_TIMEOUT_MS, 15_000);
 // Requests per IP per minute. Claude's servers present every member of an
 // organization from a few addresses, an assertion per member per hour, so this
 // is a ceiling against abuse, not a pace a real organization reaches.
@@ -136,6 +143,9 @@ export class EmaGrantError extends Error {
 }
 
 const invalidGrant = (d: string) => new EmaGrantError('invalid_grant', d);
+
+/** The Generect API's refusals of the person, not of the assertion (its `Refusal` codes). */
+const PERSON_REFUSED = new Set(['not_a_member', 'account_inactive', 'email_unverified']);
 
 // ---------------------------------------------------------------------------
 // Check 10's comparison. RFC 8707 resource values, compared as the contract
@@ -306,8 +316,9 @@ type Fetch = typeof fetch;
 /**
  * The Generect API side, `/api/teams/ema/...` in api_parser. Authenticated with
  * MCP_EMA_SERVICE_KEY in `X-Generect-Ema-Key`. A refusal comes back as
- * `{error, error_description}` and is passed on as `invalid_grant` with that
- * text, which Claude shows the administrator in its connection test.
+ * `{error, error_description}` and is passed on with that text, which Claude
+ * shows the administrator in its connection test: as `access_denied` when it is
+ * the person who may not sign in, as `invalid_grant` otherwise.
  */
 export class GenerectEmaDirectory implements EmaDirectory {
   constructor(
@@ -356,7 +367,7 @@ export class GenerectEmaDirectory implements EmaDirectory {
       typeof data?.error === 'string'
     ) {
       const desc = typeof data.error_description === 'string' ? data.error_description : data.error;
-      throw invalidGrant(desc.slice(0, 300));
+      throw new EmaGrantError(PERSON_REFUSED.has(data.error) ? 'access_denied' : 'invalid_grant', desc.slice(0, 300));
     }
     if (res.status >= 400 && res.status < 500) {
       console.error(
@@ -523,11 +534,15 @@ export async function exchangeAssertion(
   if (typeof payload.sub !== 'string' || !payload.sub) throw invalidGrant('The assertion has no subject.');
 
   // 8 time. jose enforced exp with the skew; exp and iat must also be present,
-  // and iat may not be in the future.
+  // iat may not be in the future, and the two may not be far apart (ours, not
+  // the guide's: it leaves the lifetime to the issuer).
   if (typeof payload.exp !== 'number') throw invalidGrant('The assertion has no exp.');
   if (payload.exp + CLOCK_SKEW_SECONDS <= now) throw invalidGrant('The assertion has expired.');
   if (typeof payload.iat !== 'number') throw invalidGrant('The assertion has no iat.');
   if (payload.iat > now + CLOCK_SKEW_SECONDS) throw invalidGrant('The assertion was issued in the future.');
+  if (payload.exp - payload.iat > MAX_ASSERTION_LIFETIME_SECONDS) {
+    throw invalidGrant(`The assertion is valid for longer than ${MAX_ASSERTION_LIFETIME_SECONDS} seconds.`);
+  }
 
   // 9 replay.
   if (typeof payload.jti !== 'string' || !payload.jti) throw invalidGrant('The assertion has no jti.');

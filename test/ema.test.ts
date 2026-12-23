@@ -19,6 +19,8 @@ process.env.OAUTH_BASE_URL = 'https://mcp.example.test';
 delete process.env.GENERECT_API_KEY;
 delete process.env.MCP_EMA_CLIENT_IDS;
 delete process.env.MCP_EMA_ACCESS_TOKEN_TTL_SECONDS;
+// Not a number on purpose, see the GenerectEmaDirectory test.
+process.env.MCP_UPSTREAM_TIMEOUT_MS = '15s';
 
 const ema = await import('../src/auth/ema.ts');
 const { verifyAccessToken, extractApiToken } = await import('../src/auth/jwt.ts');
@@ -89,7 +91,7 @@ const directory = {
   },
   async memberToken(q: { assertion: string; clientId: string }) {
     world.memberCalls.push(q);
-    if (world.memberRefusal) throw new ema.EmaGrantError('invalid_grant', world.memberRefusal);
+    if (world.memberRefusal) throw new ema.EmaGrantError('access_denied', world.memberRefusal);
     return { apiToken: 'member-api-key', userId: 'user-1', workspaceId: 'team-a' };
   },
 };
@@ -280,7 +282,7 @@ test('refused with invalid_target: a resource that is not this server', async ()
 
 test('refused: the member lookup (unverified address, not a member) is passed on', async () => {
   world.memberRefusal = 'alex@example.com has not verified the email address of their Generect account.';
-  await refused(exchange(await assertion()), 'invalid_grant', /verified/);
+  await refused(exchange(await assertion()), 'access_denied', /verified/);
 });
 
 // --- the remaining checks ------------------------------------------------------
@@ -418,6 +420,16 @@ test('time: 60 seconds of clock skew, no more', async () => {
   await refused(exchange(await assertion({ iat: now + 120, exp: now + 200 })), 'invalid_grant', /future/);
 });
 
+test('time: an assertion that claims a long life is refused, however much of it is left', async () => {
+  const now = Math.floor(nowMs / 1000);
+  const longest = ema.MAX_ASSERTION_LIFETIME_SECONDS;
+  await exchange(await assertion({ exp: now + longest }));
+  await refused(exchange(await assertion({ exp: now + longest + 1 })), 'invalid_grant', /longer than/);
+  await refused(exchange(await assertion({ iat: now - longest, exp: now + 45 })), 'invalid_grant', /longer than/);
+  assert.equal(world.memberCalls.length, 1, 'refused before the API is asked for a key');
+  assert.equal(d.jtis.size, 1, 'and never held in the replay store');
+});
+
 test('refused: malformed requests', async () => {
   await refused(exchange(''), 'invalid_request');
   await refused(exchange('not.a.jwt'), 'invalid_grant');
@@ -500,6 +512,13 @@ test('GenerectEmaDirectory: service key header, paths, bodies, and error mapping
   const cases: Array<[number, any, string, number]> = [
     [404, { error: 'unknown_issuer', error_description: 'No Generect team trusts this issuer.' }, 'invalid_grant', 400],
     [409, { error: 'ambiguous_issuer', error_description: 'Several teams trust this issuer.' }, 'invalid_grant', 400],
+    [404, { error: 'tenant_mismatch', error_description: 'Another team.' }, 'invalid_grant', 400],
+    [400, { error: 'invalid_assertion', error_description: 'Already used.' }, 'invalid_grant', 400],
+    [400, { error: 'no_email', error_description: 'No email address.' }, 'invalid_grant', 400],
+    // A valid assertion for a person who may not sign in (the guide's "Find the user").
+    [404, { error: 'not_a_member', error_description: 'Not a member of the team.' }, 'access_denied', 400],
+    [409, { error: 'account_inactive', error_description: 'Not active.' }, 'access_denied', 400],
+    [409, { error: 'email_unverified', error_description: 'Not verified.' }, 'access_denied', 400],
     [401, { detail: 'nope' }, 'server_error', 500],
     [403, { error: 'forbidden' }, 'server_error', 500],
     [404, { detail: 'Not found.' }, 'server_error', 500],
@@ -531,6 +550,20 @@ test('GenerectEmaDirectory: service key header, paths, bodies, and error mapping
     50,
   );
   await assert.rejects(slow.resolveWorkspace({ iss: ISS }), (e: any) => e.error === 'temporarily_unavailable');
+
+  // MCP_UPSTREAM_TIMEOUT_MS is not a number in this file (top): the default holds,
+  // where NaN would abort every call at once.
+  const takesAMoment = (async (_url: string, init: any) => {
+    await new Promise(r => setTimeout(r, 60));
+    if (init.signal.aborted) throw new Error('aborted');
+    return new Response(JSON.stringify({ team_id: 't1', trusted_issuers: [ISS] }), { status: 200 });
+  }) as unknown as typeof fetch;
+  const patient = new ema.GenerectEmaDirectory(
+    takesAMoment,
+    () => 'https://api.example.test',
+    () => 'svc-key',
+  );
+  assert.equal((await patient.resolveWorkspace({ iss: ISS })).workspaceId, 't1');
 
   const noKey = new ema.GenerectEmaDirectory(
     f,
