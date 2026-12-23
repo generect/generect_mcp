@@ -4,7 +4,10 @@ import cors from 'cors';
 import { randomUUID } from 'node:crypto';
 import { NodeStreamableHTTPServerTransport, toNodeHandler, toWebRequest } from '@modelcontextprotocol/node';
 import { createMcpHandler, isInitializeRequest, isLegacyRequest } from '@modelcontextprotocol/server';
-import { createMcpServer as createMcpServerFor } from './mcp-server.js';
+import { createGuestServer, createMcpServer as createMcpServerFor } from './mcp-server.js';
+import { GUEST_PATH, GuestDesk } from './guest.js';
+import { guestRoutes } from './guest-routes.js';
+import { getOAuthBaseUrl } from './auth/jwt.js';
 import { toAuthHeader } from './auth/credential.js';
 import { VERSION } from './version.js';
 import type { Analytics } from './analytics.js';
@@ -172,6 +175,31 @@ export function createApp(fetcher: typeof fetch = fetch, options: AppOptions = {
     return server;
   }
 
+  // A company search without an account (src/guest.ts). Off unless the key of the guest
+  // account is set, and it needs the app's consent page to sign the person in later.
+  const guestKey = process.env.MCP_GUEST_API_KEY || '';
+  const consentUrl = process.env.MCP_CONSENT_URL || '';
+  const guestsOpen = Boolean(guestKey && consentUrl);
+  if (guestsOpen) {
+    const baseUrl = getOAuthBaseUrl();
+    const desk = new GuestDesk({ key: guestKey, apiBase, baseUrl, fetcher });
+    void desk.loadNetworks();
+    setInterval(() => void desk.loadNetworks(), 24 * 60 * 60 * 1000).unref();
+    app.use(
+      guestRoutes({
+        desk,
+        consentUrl,
+        baseUrl,
+        createServer: caller => {
+          const server = createGuestServer(fetcher, apiBase, caller);
+          options.analytics?.instrument(server);
+          return server;
+        },
+      }),
+    );
+  }
+  const mcpPaths = guestsOpen ? ['/mcp', GUEST_PATH] : ['/mcp'];
+
   // Protocol revision 2026-07-28 is stateless: no initialize, no Mcp-Session-Id,
   // the client's version and capabilities ride in every request's _meta, and the
   // SDK answers server/discover itself. Each such request gets a fresh instance.
@@ -198,7 +226,7 @@ export function createApp(fetcher: typeof fetch = fetch, options: AppOptions = {
   };
 
   app.post(
-    '/mcp',
+    mcpPaths,
     requireBearerAuth,
     wrapAsync(async (req: AuthenticatedRequest, res: Response) => {
       if (!(await isLegacyRequest(await toWebRequest(req as any, req.body), req.body))) {
@@ -235,7 +263,7 @@ export function createApp(fetcher: typeof fetch = fetch, options: AppOptions = {
   );
 
   app.get(
-    '/mcp',
+    mcpPaths,
     requireBearerAuth,
     wrapAsync(async (req: AuthenticatedRequest, res: Response) => {
       if (sessionlessModern(req)) {
@@ -254,7 +282,7 @@ export function createApp(fetcher: typeof fetch = fetch, options: AppOptions = {
   );
 
   app.delete(
-    '/mcp',
+    mcpPaths,
     requireBearerAuth,
     wrapAsync(async (req: AuthenticatedRequest, res: Response) => {
       if (sessionlessModern(req)) {

@@ -531,7 +531,7 @@ async function handleHandoffInfo(req: Request, res: Response) {
   const target = describeRedirectTarget(h.redirectUri);
   res.json({
     client_name: h.clientName,
-    redirect_host: target.label,
+    redirect_host: h.returnsTo ?? target.label,
     // Lets the product consent page say "opens an app on your computer" for a
     // private-use scheme callback, where a bare host means nothing to the user.
     redirect_is_app: target.isExternalApp,
@@ -574,7 +574,8 @@ async function handleBroker(req: Request, res: Response) {
   // User declined: send them back to the client with a spec-compliant error.
   if (deny) {
     const url = new URL(h.redirectUri);
-    url.searchParams.set('error', 'access_denied');
+    if (h.approve) url.searchParams.set('result', 'cancelled');
+    else url.searchParams.set('error', 'access_denied');
     if (h.state) url.searchParams.set('state', h.state);
     res.json({ redirect_url: url.toString() });
     return;
@@ -596,6 +597,11 @@ async function handleBroker(req: Request, res: Response) {
   const validation = await validateApiToken(apiToken);
   if (!validation.valid) {
     res.status(400).json({ error: 'invalid_token', error_description: validation.error || 'Invalid API token.' });
+    return;
+  }
+
+  if (h.approve) {
+    res.json({ redirect_url: await h.approve(toApiKey(apiToken)) });
     return;
   }
 
