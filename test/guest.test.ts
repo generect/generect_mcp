@@ -88,7 +88,7 @@ const realFetch = globalThis.fetch;
 before(async () => {
   // The OAuth routes ask the API with the global fetch.
   globalThis.fetch = ((url: any, init: any) =>
-    String(url).startsWith('https://api.generect.com') ? api(url, init) : realFetch(url, init)) as typeof fetch;
+    new URL(String(url)).origin === 'https://api.generect.com' ? api(url, init) : realFetch(url, init)) as typeof fetch;
   server = createApp(api).listen(0, '127.0.0.1');
   await new Promise(r => server.once('listening', r));
   base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
