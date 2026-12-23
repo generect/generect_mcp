@@ -13,14 +13,19 @@
   <a href="https://www.npmjs.com/package/generect-ultimate-mcp"><img src="https://img.shields.io/npm/v/generect-ultimate-mcp?label=npm" alt="npm version"></a>
   <a href="https://registry.modelcontextprotocol.io/?q=com.generect"><img src="https://img.shields.io/badge/MCP%20Registry-com.generect%2Fgenerect--mcp-black" alt="MCP Registry"></a>
   <a href="https://docs.generect.com/integrations/mcp"><img src="https://img.shields.io/badge/docs-docs.generect.com-black" alt="Docs"></a>
+  <a href="https://glama.ai/mcp/servers/generect/generect_mcp"><img src="https://glama.ai/mcp/servers/generect/generect_mcp/badges/score.svg" alt="Generect MCP server on Glama"></a>
   <a href="LICENSE"><img src="https://img.shields.io/npm/l/generect-ultimate-mcp" alt="License"></a>
+</p>
+
+<p align="center">
+  <a href="https://generect.com/generect-mcp#connect"><b>Connect Generect to Claude, ChatGPT, Grok Build, VS Code or Codex: pick your agent and follow its steps</b></a>
 </p>
 
 ## What it does
 
 Generect is a B2B company data and work email platform (web app, API and MCP server) with pay-as-you-go pricing: you pay per result (such as a valid email found or a company record found), and no subscription or annual contract is required.
 
-This server gives Claude, ChatGPT, Cursor or your own agent access to Generect: search and count companies by industry, size, location and type, enrich a company from its domain or name, find a person's work email from their first name, last name and company domain, and verify email addresses.
+This server gives Claude, ChatGPT, Grok Build (formerly Cursor) or your own agent access to Generect: search and count companies by industry, size, location and type, enrich a company from its domain or name, find a person's work email from their first name, last name and company domain, and verify email addresses.
 
 - **Free to explore.** Counting companies is free, and so is a company search with thin rows (name, industry, size, HQ), up to a daily row quota per account.
 - **Pay for what you keep.** Emails are billed only when a valid one is found, company records per record found, verification per address checked.
@@ -44,9 +49,26 @@ Get an API key at [app.generect.com/settings/api](https://app.generect.com/setti
 claude mcp add --transport http generect https://mcp.generect.com/mcp
 ```
 
-**Claude.ai and Claude Desktop:** Settings, Connectors, Add custom connector, then paste `https://mcp.generect.com/mcp`.
+**Claude (web, desktop, phone):** [open Claude with Generect filled in](https://claude.ai/customize/connectors?modal=add-custom-connector&connectorName=Generect&connectorUrl=https%3A%2F%2Fmcp.generect.com%2Fmcp), or go to Customize, Connectors, Add custom connector and paste `https://mcp.generect.com/mcp`.
 
-**Cursor** (`.cursor/mcp.json`) and other JSON-configured clients:
+**ChatGPT** (Business, Enterprise and Edu plans, in the browser): on [chatgpt.com/plugins](https://chatgpt.com/plugins) press +, choose Add custom MCP server, paste `https://mcp.generect.com/mcp` and choose OAuth.
+
+**Codex**
+
+```bash
+codex mcp add generect --url https://mcp.generect.com/mcp
+```
+
+**Antigravity CLI**, or Gemini CLI if you still use it:
+
+```bash
+agy mcp add generect https://mcp.generect.com/mcp
+gemini mcp add -s user --transport http generect https://mcp.generect.com/mcp
+```
+
+**VS Code:** run MCP: Add Server from the Command Palette, pick HTTP and paste `https://mcp.generect.com/mcp`.
+
+**Grok Build, formerly Cursor** (`~/.cursor/mcp.json`) and other JSON-configured clients:
 
 ```json
 {
