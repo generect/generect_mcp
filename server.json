@@ -3,8 +3,8 @@
   "name": "com.generect/generect-mcp",
   "title": "Generect",
   "description": "Company search and enrichment, work emails from name and domain, email verification for AI agents.",
-  "version": "0.16.1",
-  "websiteUrl": "https://generect.com",
+  "version": "0.16.2",
+  "websiteUrl": "https://generect.com/generect-mcp",
   "icons": [
     {
       "src": "https://raw.githubusercontent.com/generect/generect_mcp/main/assets/icon.png",
@@ -31,7 +31,7 @@
     {
       "registryType": "npm",
       "identifier": "generect-ultimate-mcp",
-      "version": "0.16.1",
+      "version": "0.16.2",
       "transport": {
         "type": "stdio"
       },
