@@ -23,6 +23,14 @@ import { TOOL_META, TOOL_ORDER } from './tool-meta.js';
 import { registerResources } from './resources.js';
 import { registerPrompts } from './prompts.js';
 import {
+  createAccountAccess,
+  createDescriptionSearchAccess,
+  DESCRIPTION_SEARCH_PATH,
+  LEADS_OFF_CODE,
+  LEADS_OFF_MESSAGE,
+} from './access.js';
+import { installAccountView } from './account-view.js';
+import {
   checkVocabulary,
   applyCanonicalizations,
   INDUSTRIES,
@@ -278,39 +286,119 @@ async function callApi(fetcher: Fetcher, url: string, init: RequestInit, timeout
     const err: any = new Error(`Generect API responded with ${res.status}`);
     err.status = res.status;
     err.detail = data && typeof data === 'object' && 'detail' in data ? data.detail : data;
+    err.body = data;
     throw err;
   }
   return data;
 }
+
+/**
+ * The API's machine-readable reason for a refusal. Older refusals say it in
+ * `error` (402 `extra_usage_off`, 429 `weekly_search_limit`); the error handler's
+ * `error_kwargs` put newer ones in `code` (403 `leads_off`, `account_suspended`,
+ * API-key refusals). Until 0.16.0 only `error` was read, so a 403 leads_off reached
+ * the model as a bare "responded with 403".
+ */
+function apiReason(body: any): string | null {
+  if (!body || typeof body !== 'object') return null;
+  if (typeof body.error === 'string' && body.error) return body.error;
+  if (typeof body.code === 'string' && body.code) return body.code;
+  return null;
+}
+
+/** The API's human-readable `message`, when it sends one beside `detail`. */
+function apiMessage(body: any): string | null {
+  return body && typeof body === 'object' && typeof body.message === 'string' && body.message ? body.message : null;
+}
+
+/** What an account without people data can do instead (403 leads_off, api_parser PRO-2499). */
+const LEADS_OFF_STEP =
+  'Nothing was charged. This account has no people data: people search, people profiles and phone numbers are not available, so repeating this call returns the same refusal. What it can do: search and count companies (search_companies, count_companies), enrich a company by domain or name (enrich_company), find a work email with generate_email from first_name, last_name and the company domain, and verify addresses with validate_email.';
+
+/** generate_email on such an account: a candidate named by lead_id or LinkedIn URL is refused, a name and domain is not. */
+const LEADS_OFF_EMAIL_STEP =
+  'Nothing was charged for the refused candidates. This account finds work emails from a first name, a last name and the company domain only: a lead_id or a LinkedIn URL is refused (403 leads_off). Repeat those candidates as {first_name, last_name, domain}.';
+
+const isLeadsOff = (err: any) => err?.status === 403 && apiReason(err?.body) === LEADS_OFF_CODE;
 
 // Builds an MCP error result the LLM can act on (real status + reason), flagged
 // with isError so clients don't treat it as a successful empty payload.
 function apiError(err: any) {
   const status = err?.status ?? null;
   const detail = err?.detail ?? null;
-  const insufficient = typeof detail === 'string' && /insufficient funds/i.test(detail);
+  const body = err?.body && typeof err.body === 'object' ? err.body : {};
+  const reason = apiReason(body);
+  const message = apiMessage(body);
+  if (isLeadsOff(err)) {
+    return {
+      ...result({
+        error: 'People data is not available on this account (HTTP 403, code leads_off).',
+        status,
+        code: LEADS_OFF_CODE,
+        message: message ?? LEADS_OFF_MESSAGE,
+        reason,
+        next_step: LEADS_OFF_STEP,
+        cost: { operation: 'none', amount_charged_usd: 0, billed: 'refused before anything was looked up or charged' },
+      }),
+      isError: true,
+    } as any;
+  }
+  // Every refusal for want of money is a 402, whatever it says: plan credits spent with extra usage off, a team
+  // wallet, a seat cap, an empty balance (PRO-2230). A few older paths still say it with a 400.
+  const insufficient = status === 402 || (typeof detail === 'string' && /insufficient funds/i.test(detail));
   const text = typeof detail === 'string' ? detail : JSON.stringify(detail ?? '');
+  const weekSpent = status === 429 && reason === 'weekly_search_limit';
   // Only the API's own thin-tier messages ("\"thin\" search is not ...") — any
   // other "... is not enabled" error from any other tool is not about thin.
   const quotaSpent = status === 429 && /free search quota/i.test(text);
   const thinUnavailable =
-    /thin\\?"? search is not (enabled|available)/i.test(text) || /`detail` filter is not supported/i.test(text);
-  const nextStep = insufficient
-    ? 'The account is out of credits. Nothing was charged. Call get_balance, tell the user the balance, and stop. Do not retry.'
-    : quotaSpent
-      ? 'You asked for detail "thin" explicitly and today\'s free thin-row quota is used up; nothing was charged. It resets at 00:00 UTC. Continuing now means detail "full", billed per row, so ask the user before switching.'
-      : thinUnavailable
-        ? 'You asked for detail "thin" explicitly and it is not available for this account. Nothing was charged. Repeat with detail "full" (or without detail) only if the user accepts the per-row price (get_balance shows it).'
-        : undefined;
+    /thin\\?"? search is not (enabled|available)/i.test(text) ||
+    /`detail` filter is not supported/i.test(text) ||
+    /`detail` is not a supported field/i.test(text);
+  const nextStep = weekSpent
+    ? weeklyLimitStep(body)
+    : insufficient
+      ? fundingStep(reason)
+      : quotaSpent
+        ? 'You asked for detail "thin" explicitly and today\'s free thin-row quota is used up; nothing was charged. It resets at 00:00 UTC. Continuing now means detail "full", billed per row, so ask the user before switching.'
+        : thinUnavailable
+          ? 'You asked for detail "thin" explicitly and it is not available for this account. Nothing was charged. Repeat with detail "full" (or without detail) only if the user accepts the per-row price (get_balance shows it).'
+          : undefined;
   return {
     ...result({
       error: String(err?.message ?? err),
       status,
       detail,
+      ...(reason ? { reason } : {}),
+      ...(typeof body.code === 'string' && body.code ? { code: body.code } : {}),
+      ...(message ? { message } : {}),
+      ...(body.plan_credits ? { plan_credits: body.plan_credits } : {}),
+      ...(body.weekly_search_rows ? { weekly_search_rows: body.weekly_search_rows } : {}),
+      ...(body.upgrade ? { upgrade: body.upgrade } : {}),
       ...(nextStep ? { next_step: nextStep } : {}),
     }),
     isError: true,
   } as any;
+}
+
+/** What to do after a 402, by the API's own `error` code. */
+function fundingStep(reason: string | null): string {
+  if (reason === 'extra_usage_off')
+    return "The plan's credits for this period are used up and extra usage is off, so the balance does not pay. Nothing was charged. Tell the user: plan_credits shows the plan's numbers and when it renews; extra usage can be turned on in Billing. Do not retry.";
+  if (reason === 'team_balance')
+    return 'The team balance cannot pay for this. Nothing was charged. Tell the user to ask the team owner to top it up. Do not retry.';
+  if (reason === 'seat_limit')
+    return 'This seat has reached the monthly limit its team owner set. Nothing was charged. Tell the user to ask the team owner. Do not retry.';
+  return "The account is out of credits. Nothing was charged. Call get_balance (the wallet and, on a credit plan, the plan's credits), tell the user, and stop. Do not retry.";
+}
+
+/** What to do once a credit plan's free full database rows for the week are spent (PRO-2230). */
+function weeklyLimitStep(body: any): string {
+  const resets = body?.weekly_search_rows?.resets_at;
+  const upgrade = body?.upgrade?.name
+    ? ` ${body.upgrade.name} includes ${body.upgrade.weekly_search_rows} rows a week: mention it if the user needs more.`
+    : '';
+  return `This week's free full database search rows on the plan are used up${resets ? ` (they reset at ${resets})` : ''}, and full rows are not sold past them. Nothing was charged. Search with detail "thin" instead (free up to its daily quota) and tell the user.${upgrade} Do not retry the full search.`;
 }
 
 const V1 = '/api/v1';
@@ -435,7 +523,7 @@ function nextPageArgs(args: any, rows: any[], idField: 'id' | 'sales_id' = 'id')
 // database vs realtime
 // ---------------------------------------------------------------------------
 // Every search/enrich operation exists twice: `database` (cached, sub-second,
-// cheaper, free counts) and `realtime` (live LinkedIn, pricier, billable counts).
+// cheaper, free counts) and `realtime` (a real-time lookup, pricier, billable counts).
 // The cheap mode supports a smaller filter set, and the API rejects the rest
 // with a precise 400 that names the offending filter. So instead of hardcoding a
 // filter taxonomy that silently rots as the API grows, `auto` mode TRIES the
@@ -461,7 +549,7 @@ function modeParam(what: string) {
   return z
     .enum(['auto', 'database', 'realtime'])
     .describe(
-      `Data mode. "database" = Generect's own index: sub-second, free counts, free thin rows (see detail) or cheaper full rows; it accepts a subset of the filters today and names any it rejects. "realtime" = live LinkedIn lookup, 5–60s, billed per row, accepts every realtime filter. "auto" (default) tries database first and escalates to realtime only if a filter you passed is rejected there (the escalation is reported, and is refused above the per-call spend ceiling). Pick "database" explicitly when ${what} and cost matters more than freshness.`,
+      `Data mode. "database" = Generect's own index: sub-second, free counts, free thin rows (see detail) or cheaper full rows; it accepts a subset of the filters today and names any it rejects. "realtime" = a real-time lookup, 5 to 60 seconds, billed per row, accepts every realtime filter. "auto" (default) tries database first and escalates to realtime only if a filter you passed is rejected there (the escalation is reported, and is refused above the per-call spend ceiling). Pick "database" explicitly when ${what} and cost matters more than freshness.`,
     )
     .optional();
 }
@@ -564,6 +652,8 @@ function thinRefusal(err: any): string | null {
   // That must NOT read as a realtime-only filter — auto mode would escalate every
   // default search to the pricier live endpoint. Measured on prod 2026-09-24.
   if (unsupportedFilters(err?.detail).includes('detail')) return 'not_supported';
+  // company-leads before its thin tier (api_parser PRO-2230): "`detail` is not a supported field for ..."
+  if (/`detail` is not a supported field/i.test(text)) return 'not_supported';
   return null;
 }
 
@@ -623,8 +713,9 @@ function notSent(why: string) {
 
 // ``detail`` on a database search. "thin" is the free tier (api_parser
 // search.v1.free_tier): whitelisted fields, $0, daily per-account quota. The
-// flat leads/companies database endpoints accept it; realtime and the
-// two-level company-leads endpoint do not, so it is only ever sent there.
+// database leads, companies and company-leads endpoints accept it (company-leads
+// since api_parser PRO-2230; before, it names `detail` an unknown field, and a
+// defaulted thin search falls back to full rows); realtime does not.
 type Detail = 'thin' | 'full';
 
 function detailParam(what: 'lead' | 'company') {
@@ -632,19 +723,20 @@ function detailParam(what: 'lead' | 'company') {
     what === 'lead'
       ? 'id, name, job_title, seniority, location, company name/id/industry/country'
       : 'id, name, industry, headcount_range, HQ country/city, company_type, founded_year';
+  const next =
+    what === 'lead'
+      ? 'generate_email takes the lead id directly, enrich_* gives the full record.'
+      : 'enrich_company gives the full record, including the domain that generate_email takes with a name.';
   return z
     .enum(['thin', 'full'])
     .describe(
-      `Row detail for the database search. Thin rows are FREE (${thin}; no LinkedIn URL, domain, contacts or history) up to a daily per-account row quota that resets at 00:00 UTC. Omitted (default): thin while the free tier is available; once it is not (quota spent, a custom-contract account, a server without the tier) the search continues as before: full rows billed per row, marked thin_unavailable in the result, under the spend ceiling. "thin": free rows only, never billed, never escalated to realtime; a spent quota is a 429 and a realtime-only filter is an error. "full": the whole record, billed per row. Browse thin, then spend only on the rows you keep: generate_email takes the lead id directly, enrich_* gives the full record.`,
+      `Row detail for the database search. Thin rows are FREE (${thin}; no LinkedIn URL, domain, contacts or history) up to a daily per-account row quota that resets at 00:00 UTC. Omitted (default): thin while the free tier is available; once it is not (quota spent, a custom-contract account, a server without the tier) the search continues as before: full rows billed per row, marked thin_unavailable in the result, under the spend ceiling. "thin": free rows only, never billed, never escalated to realtime; a spent quota is a 429 and a realtime-only filter is an error. "full": the whole record, billed per row. Browse thin, then spend only on the rows you keep: ${next}`,
     )
     .optional();
 }
 
 /** What a search will actually send: thin only where the API accepts it. */
-function resolveDetail(
-  args: any,
-  opts: { twoLevel?: boolean },
-): { thin: boolean; defaulted?: boolean; explicit?: boolean; conflict?: string } {
+function resolveDetail(args: any): { thin: boolean; defaulted?: boolean; explicit?: boolean; conflict?: string } {
   const asked: Detail | undefined = args?.detail;
   const mode: Mode = args?.mode ?? 'auto';
   if (asked === 'thin' && mode === 'realtime') {
@@ -653,14 +745,19 @@ function resolveDetail(
       conflict: 'detail "thin" exists only in database mode; realtime always returns full, billed rows.',
     };
   }
-  if (asked === 'thin' && opts.twoLevel) {
-    return {
-      thin: false,
-      conflict: 'detail "thin" is not available with company_filters (two-level search); drop one of them.',
-    };
-  }
-  const thin = (asked ?? 'thin') === 'thin' && mode !== 'realtime' && !opts.twoLevel;
+  const thin = (asked ?? 'thin') === 'thin' && mode !== 'realtime';
   return { thin, defaulted: thin && asked === undefined, explicit: thin && asked === 'thin' };
+}
+
+/** A credit plan's free full database rows this week, when the API reports them (PRO-2230). */
+function weeklyFacts(data: any): Record<string, unknown> {
+  const week = data?.meta?.weekly_search_rows;
+  if (!week) return {};
+  return {
+    weekly_search_rows: week,
+    weekly_note:
+      "Full rows free on the account's credit plan, counted against this week's rows (reset on Monday 00:00 UTC).",
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -860,6 +957,44 @@ function compactCompany(company: any) {
   };
 }
 
+// ai_company_search: the API checks at most 25 companies in a call.
+const MAX_DESCRIBED = 25;
+const DEFAULT_DESCRIBED = 10;
+
+/** A company with what its website said about the description; `check` is absent when it was not checked. */
+function describedCompany(company: any, check: any) {
+  return {
+    ...compactCompany(company),
+    ...(check
+      ? {
+          verdict: check.verdict ?? null,
+          probability: check.probability ?? null,
+          line: check.line || null,
+          quote: check.quote || null,
+          quote_in_english: check.english || null,
+          source_url: check.source_url ?? null,
+          ...(check.size ? { size_on_website: check.size } : {}),
+        }
+      : {}),
+  };
+}
+
+/** Matches first, then the unclear ones, the ones that do not fit last. The sort keeps the API's order among equals. */
+function likelihood(company: { verdict?: string; probability?: number | null }): number {
+  const group = ({ match: 3, unsure: 2, no: 0 } as Record<string, number>)[company.verdict ?? ''] ?? 1;
+  return group + (company.probability ?? 0) / 2;
+}
+
+/** What the search and its check charged together, as the API reports it. */
+function chargedBy(...answers: any[]) {
+  const amounts = answers.map(answer => answer?.meta?.amount_charged).filter(amount => typeof amount === 'number');
+  return {
+    operation: 'ai_company_search',
+    amount_charged_usd: amounts.length ? round(amounts.reduce((sum, amount) => sum + amount, 0)) : null,
+    billed: 'as the API reports for the search and the website check',
+  };
+}
+
 // Identity-only record from POST /profile/resolve/. Drops the two signed CDN
 // photo URLs (long, and they expire) and the fields that duplicate others
 // (`sales_id` === `id`, `unformatted_full_name` === `full_name`). `compact:
@@ -883,7 +1018,7 @@ const compactParam = (what: string) =>
   z
     .boolean()
     .describe(
-      `Default true: return a small per-${what} summary (including the Generect \`id\`, which every later step accepts). Set false for the full raw record (~80 fields), only worth it when you specifically need skills, education or other deep fields.`,
+      `Default true: return a small per-${what} summary (including the Generect \`id\`, which every later step accepts). Set false for the full raw record (~80 fields), only worth it when you specifically need ${what === 'company' ? 'fields the summary leaves out' : 'skills, education or other deep fields'}.`,
     )
     .optional();
 
@@ -1051,12 +1186,11 @@ const COMPANY_FILTERS = {
     .optional(),
   company_names: z
     .array(z.string())
-    .describe('Restrict to specific company names' + REALTIME_ONLY_NOTE)
+    .describe(
+      'Restrict to specific company names. Works in database mode too, and one call takes the whole list, so a list of target accounts is one search, not one search per company.',
+    )
     .optional(),
-  technologies: z
-    .array(z.string())
-    .describe('Technologies the company uses' + REALTIME_ONLY_NOTE)
-    .optional(),
+  technologies: z.array(z.string()).describe('Technologies the company uses (database: its specialities)').optional(),
   num_of_followers: z
     .array(z.string())
     .describe('LinkedIn follower buckets: "1-50","51-100","101-1000","1001-5000","5001+"' + REALTIME_ONLY_NOTE)
@@ -1079,11 +1213,13 @@ const COMPANY_FILTERS = {
     .optional(),
   linkedins_links: z
     .array(z.string())
-    .describe('Specific LinkedIn company URLs' + REALTIME_ONLY_NOTE)
+    .describe('Specific LinkedIn company URLs. Database mode too, like company_names.')
     .optional(),
   allow_unlisted_values: z
     .boolean()
-    .describe('Escape hatch for the local vocabulary check; see the lead-side field of the same name.')
+    .describe(
+      "Escape hatch. This server checks industry, headcount and company-type values against the LinkedIn vocabularies before anything is sent or billed. Set true only when you are sure a value is valid and this server's vocabulary is out of date.",
+    )
     .optional(),
 };
 
@@ -1109,9 +1245,11 @@ const PAGING = {
 const IDENTIFY_LEAD = {
   lead_id: z
     .string()
-    .describe('Generect lead id from search / preview / enrich results: the cheapest and most accurate identifier.')
+    .describe(
+      'Generect lead id from search / preview / enrich results: the most accurate identifier. Accounts with people data access only.',
+    )
     .optional(),
-  linkedin_url: z.string().describe('LinkedIn profile URL.').optional(),
+  linkedin_url: z.string().describe('LinkedIn profile URL. Accounts with people data access only.').optional(),
   first_name: z.string().describe('First name (name+domain mode).').optional(),
   last_name: z.string().describe('Last name (name+domain mode).').optional(),
   domain: z.string().describe('Company domain without protocol, e.g. "stripe.com" (name+domain mode).').optional(),
@@ -1133,6 +1271,21 @@ function leadIdentifier(args: any, domainField: 'domain' | 'company'): Record<st
     { status: 400 },
   );
 }
+
+// generate_email and start_bulk_job read differently to an account without people data
+// (src/account-view.ts): the same tool, fewer inputs.
+const GENERATE_EMAIL_TAIL = `\`candidates\` resolves several people in one call; more than 10 go to an async bulk job instead, which returns a job_id for get_bulk_job. A result's \`email_status\`, when the API sends it, says how sure the address is: \`verified\`; \`catchall_verified\` (the domain accepts any address, but Microsoft, Google or Mimecast confirmed this mailbox); \`catchall_unverified\` ("Probably valid": the domain accepts any address and nobody confirmed the mailbox). A \`catchall_unverified\` address is delivered and not billed: its amount_charged_usd is 0, and it is a likely address, not a confirmed one.`;
+
+const GENERATE_EMAIL_DESCRIPTION = `Find and verify a work email from a person's first name, last name and company domain. ${priceTag('email_find')} Accounts with people data access can also name the person by lead_id or LinkedIn URL. ${GENERATE_EMAIL_TAIL}`;
+
+const GENERATE_EMAIL_LEADS_OFF = `Find and verify a work email from a person's first name, last name and company domain. ${priceTag('email_find')} ${GENERATE_EMAIL_TAIL}`;
+
+const START_BULK_JOB_TAIL =
+  'Billable at the same per-record rate as the single-record tool, and the whole cost is reserved at submit time: a submitted job keeps running (and charging) even if nobody polls it. Meant for a list the user has approved. get_bulk_job polls it, and a webhook (create_webhook) reports when it finishes.';
+
+const START_BULK_JOB_DESCRIPTION = `Submit up to 50 records for asynchronous processing and get a job_id back: work emails from names and company domains, or company enrichment; phone numbers and people enrichment are available to accounts with people data access. ${START_BULK_JOB_TAIL}`;
+
+const START_BULK_JOB_LEADS_OFF = `Submit up to 50 records for asynchronous processing and get a job_id back: work emails from first name, last name and company domain, or company enrichment. ${START_BULK_JOB_TAIL}`;
 
 export function registerTools(server: McpServer, fetcher: Fetcher, apiBase: string, apiKey: string) {
   const registrar = createRegistrar(server);
@@ -1166,6 +1319,19 @@ export function registerTools(server: McpServer, fetcher: Fetcher, apiBase: stri
   const priceBook = (authorization: string, headers: Record<string, string>) =>
     fetchPriceBook(fetcher, apiBase, authorization, headers);
 
+  // Does the caller's account have people data? (src/access.ts)
+  const access = createAccountAccess(fetcher, apiBase);
+  // Company tools ask while their own API call runs: users/me is free and cached per key
+  // for 5 minutes (tools/list usually filled it already). Only a known "no people data"
+  // changes a result: the view then offers no people search, and count_companies quotes
+  // no people prices. A failed lookup changes nothing; the API still refuses people calls.
+  const noPeopleData = (authorization: string): Promise<boolean> =>
+    access.leadsOff(authorization).then(
+      leadsOff => leadsOff === true,
+      () => false,
+    );
+  const peopleDataFlag = (noPeople: boolean) => (noPeople ? { people_data: false } : {});
+
   // =========================================================================
   // FREE PRE-FLIGHT — the tools an agent should reach for first
   // =========================================================================
@@ -1174,7 +1340,7 @@ export function registerTools(server: McpServer, fetcher: Fetcher, apiBase: stri
   loggedTool(
     registrar,
     'count_leads',
-    `How many leads match an ICP, and what pulling them would cost at this account's prices. ${priceTag('count_database')} It is the only way to size an audience without paying per row, which makes it the first step before search_leads. A realtime count is not free ($${listPrice('count_realtime')} flat at the Tier 0 list price); it runs only when mode:"realtime" is passed explicitly.`,
+    `How many people match an ICP, and what pulling them would cost at this account's prices. Available to accounts with people data access. ${priceTag('count_database')} It sizes an audience without paying per row, ahead of search_leads. A realtime count is not free ($${listPrice('count_realtime')} flat at the Tier 0 list price); it runs only when mode:"realtime" is passed explicitly.`,
     {
       ...LEAD_FILTERS,
       ...LEGACY_LEAD_SHAPE,
@@ -1294,7 +1460,7 @@ export function registerTools(server: McpServer, fetcher: Fetcher, apiBase: stri
   loggedTool(
     registrar,
     'count_companies',
-    `How many companies match an ICP, and what pulling them would cost. ${priceTag('count_database')} The first step before search_companies. As with count_leads, a realtime count costs $${listPrice('count_realtime')} at the Tier 0 list price and runs only when mode:"realtime" is passed explicitly.`,
+    `How many companies match an ICP (industry, size, location, company type), and what pulling them would cost at this account's prices. ${priceTag('count_database')} It sizes a market without paying per row, ahead of search_companies. A realtime count is not free ($${listPrice('count_realtime')} flat at the Tier 0 list price); it runs only when mode:"realtime" is passed explicitly.`,
     {
       ...COMPANY_FILTERS,
       ...LEGACY_COMPANY_SHAPE,
@@ -1313,6 +1479,7 @@ export function registerTools(server: McpServer, fetcher: Fetcher, apiBase: stri
         const gate = gateVocabulary(args, body);
         if (gate.blocking.length > 0) return vocabularyBlocked(gate.blocking);
         const warnings = gate.warnings.length > 0 ? gate.warnings : undefined;
+        const noPeople = noPeopleData(Authorization);
 
         if (mode === 'realtime') {
           const data = await callApi(
@@ -1328,7 +1495,9 @@ export function registerTools(server: McpServer, fetcher: Fetcher, apiBase: stri
             deprecated_params_ignored: legacyUsed(args),
             vocabulary_warnings: warnings,
             cost: receipt('count_realtime', data),
-            next_step_estimate: estimateBlock(book, 'realtime', data?.data?.results_count),
+            next_step_estimate: estimateBlock(book, 'realtime', data?.data?.results_count, {
+              people: !(await noPeople),
+            }),
           });
         }
         try {
@@ -1344,7 +1513,7 @@ export function registerTools(server: McpServer, fetcher: Fetcher, apiBase: stri
             results_count: count,
             mode: 'database',
             cost: receipt('count_database', data),
-            next_step_estimate: estimateBlock(book, 'database', count),
+            next_step_estimate: estimateBlock(book, 'database', count, { people: !(await noPeople) }),
             ...(count === 0
               ? { advice: 'Zero matches. Loosen a filter or try mode:"realtime" before paying for anything.' }
               : {}),
@@ -1377,7 +1546,7 @@ export function registerTools(server: McpServer, fetcher: Fetcher, apiBase: stri
   loggedTool(
     registrar,
     'get_balance',
-    `Account balance, month-to-date usage and this account's own per-operation prices. ${priceTag('count_database')} balance_usd is the wallet; grants_usd is bonus and plan credit (sign-up bonus, perks, plan allowance), reported apart. Grants are spent first, but only on the operations each one covers: a promo perk or a plan allowance may not pay for API calls, and a perk never pays for phone numbers, so the two figures do not add up to what the account can spend. Useful before a batch of paid work (what the user can afford) and after it (what was spent). These are the account's real rates; prices in tool descriptions are list prices.`,
+    `Account balance, month-to-date usage and this account's own per-operation prices. ${priceTag('count_database')} balance_usd is the wallet; grants_usd is bonus and plan credit in dollars (sign-up bonus, perks, plan allowance), reported apart. On a credit plan, plan_credits gives the plan in its own credits: credits_per_month, credits_spent and credits_remaining this period, renews_at, extra_usage (whether the wallet pays once the credits are spent), pays_for_api (whether API calls such as generate_email and validate_email spend these credits first) and weekly_search_rows (free full database search rows left this week; null when the plan has none). An account can work while balance_usd is near zero when its plan pays: judge by plan_credits, not by the wallet alone. Grants are spent only on the operations each one covers: a promo perk may not pay for API calls, so the figures do not add up to what the account can spend. Useful before a batch of paid work (what the user can afford) and after it (what was spent). These are the account's real rates; prices in tool descriptions are list prices.`,
     {
       include_transactions: z
         .number()
@@ -1413,6 +1582,9 @@ export function registerTools(server: McpServer, fetcher: Fetcher, apiBase: stri
           preview_tier: account?.data?.preview_tier ?? null,
           cost: { operation: 'account', amount_charged_usd: 0, billed: 'free endpoint' },
         };
+        // null off a plan; absent from an API before PRO-2230
+        const planCredits = account?.data?.credits?.plan_credits;
+        if (planCredits !== undefined) out.plan_credits = planCredits;
         if (args?.include_prices !== false) {
           const book = await priceBook(Authorization, headers);
           out.your_prices_usd = book.prices;
@@ -1466,14 +1638,16 @@ export function registerTools(server: McpServer, fetcher: Fetcher, apiBase: stri
   loggedTool(
     registrar,
     'search_leads',
-    `Return leads (people) matching an ICP. Free by default while the account has free thin rows left today (a daily quota; detail "thin" guarantees $0). detail "full" is ${priceTag('search_database').replace(/^Billable: /, 'billable: ')} Realtime, and an automatic escalation to it, are billed per row too. count_leads sizes the audience for free first. Rows never include email or phone; generate_email (which takes the lead id) and find_phone add those for the ids you keep. Ordering is not stable, so pages are fetched by passing the ids you already have in exclude_ids rather than by offset.`,
+    `People matching an ICP (job title, seniority, location, employer). Available to accounts with people data access. Free by default while the account has free thin rows left today (a daily quota; detail "thin" guarantees $0). detail "full" is ${priceTag('search_database').replace(/^Billable: /, 'billable: ')} Realtime, and an automatic escalation to it, are billed per row too. count_leads gives the size for free. Rows carry no email or phone; generate_email accepts a row's lead id. Ordering is not stable, so pages are fetched by passing the ids already returned in exclude_ids rather than by offset.`,
     {
       ...LEAD_FILTERS,
       ...LEGACY_LEAD_SHAPE,
       company_filters: z
         .object(COMPANY_FILTERS)
         .partial()
-        .describe('Optional: only return leads at companies matching these filters (two-level ICP).')
+        .describe(
+          'Optional: only return leads at companies matching these filters (two-level ICP). A list of target accounts goes here as company_names or linkedins_links: one call for the whole list, thin and free by default like any database search.',
+        )
         .optional(),
       mode: modeParam('freshness is not critical'),
       detail: detailParam('lead'),
@@ -1493,7 +1667,7 @@ export function registerTools(server: McpServer, fetcher: Fetcher, apiBase: stri
         const gate = gateVocabulary(args, leadFilters, companyFilters);
         if (gate.blocking.length > 0) return vocabularyBlocked(gate.blocking);
 
-        const detail = resolveDetail(args, { twoLevel });
+        const detail = resolveDetail(args);
         if (detail.conflict) return notSent(detail.conflict);
 
         const book = await priceBook(Authorization, headers);
@@ -1546,6 +1720,7 @@ export function registerTools(server: McpServer, fetcher: Fetcher, apiBase: stri
           vocabulary_warnings: gate.warnings.length > 0 ? gate.warnings : undefined,
           cost: receipt(searchOp(mode, servedThin(mode, detail.thin, data, thin_unavailable)), data),
           ...thinFacts(mode, servedThin(mode, detail.thin, data, thin_unavailable), data, thin_unavailable),
+          ...weeklyFacts(data),
           leads: Array.isArray(leads) ? (compact ? leads.map(compactLead) : leads) : leads,
           next_page_args: nextPageArgs(args, Array.isArray(leads) ? leads : []),
         });
@@ -1559,7 +1734,7 @@ export function registerTools(server: McpServer, fetcher: Fetcher, apiBase: stri
   loggedTool(
     registrar,
     'search_companies',
-    `Return companies matching an ICP. Free by default while the account has free thin rows left today (a daily quota; detail "thin" guarantees $0). Thin rows carry no domain; enrich_company adds it for the ones you keep. detail "full" is ${priceTag('search_database').replace(/^Billable: /, 'billable: ')} Realtime is billed per row too. count_companies sizes the result for free first. headcount_range is a snapshot taken when the record was indexed and can lag the company's current size; the filter itself is applied at query time.`,
+    `Companies matching an ICP: industry, headcount, HQ location, company type, technologies. Free by default while the account has free thin rows left today (a daily quota; detail "thin" guarantees $0). Thin rows carry no domain; enrich_company returns it, and the domain is what generate_email takes with a person's name. detail "full" is ${priceTag('search_database').replace(/^Billable: /, 'billable: ')} Realtime is billed per row too. count_companies sizes the result for free first. headcount_range is a snapshot taken when the record was indexed and can lag the company's current size; the filter itself is applied at query time.`,
     {
       ...COMPANY_FILTERS,
       ...LEGACY_COMPANY_SHAPE,
@@ -1578,7 +1753,7 @@ export function registerTools(server: McpServer, fetcher: Fetcher, apiBase: stri
         const gate = gateVocabulary(args, body);
         if (gate.blocking.length > 0) return vocabularyBlocked(gate.blocking);
 
-        const detail = resolveDetail(args, {});
+        const detail = resolveDetail(args);
         if (detail.conflict) return notSent(detail.conflict);
 
         const book = await priceBook(Authorization, headers);
@@ -1586,6 +1761,7 @@ export function registerTools(server: McpServer, fetcher: Fetcher, apiBase: stri
           (args?.mode ?? 'auto') === 'realtime' ? 'search_realtime' : detail.thin ? 'search_thin' : 'search_database';
         const overCeiling = spendCeiling(book, likelyOp, rows, args);
         if (overCeiling) return overCeiling;
+        const noPeople = noPeopleData(Authorization);
 
         const { data, mode, escalated_because, stopped, thin_unavailable } = await withProgress(
           extra,
@@ -1624,10 +1800,123 @@ export function registerTools(server: McpServer, fetcher: Fetcher, apiBase: stri
           vocabulary_warnings: gate.warnings.length > 0 ? gate.warnings : undefined,
           cost: receipt(searchOp(mode, servedThin(mode, detail.thin, data, thin_unavailable)), data),
           ...thinFacts(mode, servedThin(mode, detail.thin, data, thin_unavailable), data, thin_unavailable),
+          ...weeklyFacts(data),
           companies: Array.isArray(companies) ? (compact ? companies.map(compactCompany) : companies) : companies,
           next_page_args: nextPageArgs(args, Array.isArray(companies) ? companies : []),
+          ...peopleDataFlag(await noPeople),
         });
       } catch (err: unknown) {
+        return apiError(err);
+      }
+    },
+  );
+
+  // 5b. ai_company_search (PVP-20, listed only to chosen accounts: src/access.ts)
+  loggedTool(
+    registrar,
+    'ai_company_search',
+    'Companies found by what they do, make or sell, asked for in plain words in any language: "small companies in France that make cheese", "agencies that run cold outreach for SaaS", "who builds cargo bikes in Denmark". It covers the requests that search_companies cannot express, because no industry filter names the business: niches, specialties, potential customers of a product. Countries, sizes and years in the text become exact filters. Each company is then checked on its own website: `verdict` (match, unsure, no, unknown), `probability` from 0 to 1, a line about it and the sentence of the website that shows it, with a translation. The likeliest come first. A check of 10 websites usually takes 3 to 15 seconds, at most 45. `filters` in the answer is what the text was read as. `cost` says what the call charged.',
+    {
+      query: z.string().min(1).max(2000).describe('The companies wanted, in plain words.'),
+      limit_by: z
+        .number()
+        .int()
+        .min(1)
+        .max(MAX_DESCRIBED)
+        .describe(`Companies to return and check in this call (1 to ${MAX_DESCRIBED}, default ${DEFAULT_DESCRIBED}).`)
+        .optional(),
+      offset_by: z.number().int().min(0).describe('Where the page starts; next_page_args carries it.').optional(),
+      filters: z
+        .record(z.string(), z.unknown())
+        .describe(
+          'Exact filters used as given instead of the ones read from the query: `filters` of an answer, changed.',
+        )
+        .optional(),
+      check_websites: z
+        .boolean()
+        .describe('Whether each company is checked on its website. Default true; false is faster and has no verdicts.')
+        .optional(),
+      timeout_ms: PAGING.timeout_ms,
+    },
+    async (args, extra) => {
+      try {
+        const Authorization = await resolveAuthHeader(extra);
+        const headers = apiHeaders(Authorization);
+        const limit = args?.limit_by ?? DEFAULT_DESCRIBED;
+        const offset = args?.offset_by ?? 0;
+        const post = (path: string, body: unknown) =>
+          callApi(
+            fetcher,
+            `${apiBase}${DESCRIPTION_SEARCH_PATH}${path}`,
+            { method: 'POST', headers, body: JSON.stringify(body) },
+            timeoutOf(args),
+          );
+
+        return await withProgress(extra, 'ai_company_search', async () => {
+          const found = await post('', {
+            query: args.query,
+            limit_by: limit,
+            offset_by: offset,
+            ...(args?.filters ? { filters: args.filters } : {}),
+          });
+          const data = found?.data ?? {};
+          const companies: any[] = Array.isArray(data.companies) ? data.companies : [];
+
+          // The companies are found by now: a check that fails leaves them without verdicts.
+          let checked: any = null;
+          let notChecked: string | undefined;
+          if (args?.check_websites !== false && companies.length > 0) {
+            try {
+              checked = await post(`${encodeURIComponent(data.request_id)}/check/`, {
+                company_ids: companies.map(company => company.id),
+              });
+            } catch (err: any) {
+              // 404: the API has the search and not the check yet.
+              notChecked =
+                typeof err?.detail === 'string' && err.status !== 404
+                  ? err.detail
+                  : 'The companies could not be checked on their websites.';
+            }
+          }
+          const checks = new Map<string, any>((checked?.data ?? []).map((row: any) => [String(row.company_id), row]));
+          return result({
+            request_id: data.request_id,
+            status: data.status,
+            ...(data.message ? { message: data.message } : {}),
+            returned: companies.length,
+            cost: chargedBy(found, checked),
+            companies: companies
+              .map(company => describedCompany(company, checks.get(String(company.id))))
+              .sort((a, b) => likelihood(b) - likelihood(a)),
+            filters: data.filters,
+            ...(data.not_applied?.length ? { not_applied: data.not_applied } : {}),
+            ...(data.warnings?.length ? { warnings: data.warnings } : {}),
+            ...(notChecked ? { not_checked: notChecked } : {}),
+            ...(data.has_more
+              ? {
+                  next_page_args: {
+                    query: args.query,
+                    limit_by: limit,
+                    offset_by: offset + limit,
+                    ...(args?.filters ? { filters: args.filters } : {}),
+                    ...(args?.check_websites === false ? { check_websites: false } : {}),
+                  },
+                }
+              : {}),
+          });
+        });
+      } catch (err: any) {
+        // The API's 404 here is not "nothing found": the search is not open for this account.
+        if (err?.status === 404) {
+          return {
+            ...result({
+              error: 'The company search by description is not available on this account.',
+              status: 404,
+              next_step: 'Nothing was charged. search_companies finds companies by industry, size, location and type.',
+            }),
+            isError: true,
+          } as any;
+        }
         return apiError(err);
       }
     },
@@ -1637,7 +1926,7 @@ export function registerTools(server: McpServer, fetcher: Fetcher, apiBase: stri
   loggedTool(
     registrar,
     'preview_leads',
-    `A cheap look at the actual people behind a count, before a full search. ${priceTag('preview')} Preview rows carry a Generect \`id\`, so the usual flow is: preview many, pick the few that fit, then enrich_lead or generate_email only on those. By the API contract preview rows are masked (no LinkedIn URL, domain, email or phone); an account that gets more than that cannot rely on it.`,
+    `A low-cost sample of the people behind a count, before a full search. Available to accounts with people data access. ${priceTag('preview')} Preview rows carry a Generect \`id\` that enrich_lead and generate_email accept. By the API contract preview rows are masked (no LinkedIn URL, domain, email or phone); an account that gets more than that cannot rely on it.`,
     {
       ...LEAD_FILTERS,
       ...LEGACY_LEAD_SHAPE,
@@ -1733,7 +2022,7 @@ export function registerTools(server: McpServer, fetcher: Fetcher, apiBase: stri
   loggedTool(
     registrar,
     'enrich_lead',
-    `Full profile for one known person, by Generect id, LinkedIn URL or work email (reverse lookup). ${priceTag('enrich_database')} Not found costs nothing. The \`id\` from a search or preview result is the most accurate identifier. start_bulk_job handles many people at once.`,
+    `Full profile for one known person, by Generect id, LinkedIn URL or work email (reverse lookup). Available to accounts with people data access. ${priceTag('enrich_database')} Not found costs nothing. The \`id\` from a search or preview result is the most accurate identifier. start_bulk_job handles many people at once.`,
     {
       id: z.string().describe('Generect lead id from search/preview.').optional(),
       linkedin_url: z.string().describe('LinkedIn profile URL.').optional(),
@@ -1776,7 +2065,7 @@ export function registerTools(server: McpServer, fetcher: Fetcher, apiBase: stri
   loggedTool(
     registrar,
     'enrich_company',
-    `Full profile for one known company, by Generect id, LinkedIn URL, domain or name. ${priceTag('enrich_database')} Not found costs nothing. Domain is the most reliable identifier after id; name matching is fuzzy.`,
+    `Full company record for one known company, by Generect id, LinkedIn URL, domain or name: domain, website, industry, headcount, HQ location. ${priceTag('enrich_database')} Not found costs nothing. Domain is the most reliable identifier after id; name matching is fuzzy.`,
     {
       id: z.string().describe('Generect company id.').optional(),
       linkedin_url: z.string().describe('LinkedIn company page URL.').optional(),
@@ -1795,6 +2084,7 @@ export function registerTools(server: McpServer, fetcher: Fetcher, apiBase: stri
           throw Object.assign(new Error('Provide exactly ONE of: id, linkedin_url, domain, name.'), { status: 400 });
         }
         const body = { [identifiers[0]]: args[identifiers[0]] };
+        const noPeople = noPeopleData(Authorization);
         const { data, mode } = await callWithMode(fetcher, {
           mode: args?.mode ?? 'auto',
           dbUrl: `${apiBase}${V1}/enrich/database/company/`,
@@ -1809,6 +2099,7 @@ export function registerTools(server: McpServer, fetcher: Fetcher, apiBase: stri
           mode,
           cost: receipt(mode === 'database' ? 'enrich_database' : 'enrich_realtime', data),
           company: company && args?.compact !== false ? compactCompany(company) : company,
+          ...peopleDataFlag(await noPeople),
         });
       } catch (err: unknown) {
         return apiError(err);
@@ -1820,7 +2111,7 @@ export function registerTools(server: McpServer, fetcher: Fetcher, apiBase: stri
   loggedTool(
     registrar,
     'get_lead_by_url',
-    `Alias of enrich_lead for a LinkedIn profile URL, kept for backwards compatibility. ${priceTag('enrich_database')} enrich_lead does the same and also accepts a Generect id (the most accurate identifier) or an email for reverse lookup.`,
+    `Alias of enrich_lead for a LinkedIn profile URL, kept for backwards compatibility. Available to accounts with people data access. ${priceTag('enrich_database')} enrich_lead does the same and also accepts a Generect id (the most accurate identifier) or an email for reverse lookup.`,
     {
       url: z.string().describe('LinkedIn profile URL (e.g. https://www.linkedin.com/in/username/).'),
       ...LEGACY_ENRICH_SHAPE,
@@ -1854,87 +2145,100 @@ export function registerTools(server: McpServer, fetcher: Fetcher, apiBase: stri
     },
   );
 
-  // 10. resolve_profile
+  // 10. normalize_profile_url, and resolve_profile: its name until 0.15.0 (PRO-2469),
+  // kept as an alias with the same input, handler and price so existing clients keep working.
+  const PROFILE_URL_SCHEMA = {
+    url: z
+      .string()
+      .describe(
+        'A single LinkedIn person reference: profile URL of any flavour (including /in/ACwAA… and /sales/lead/…), a public identifier, an internal id (ACwAA… or ACoAA…) or an urn. Matched case-insensitively.',
+      )
+      .optional(),
+    id: z.string().describe('Alias for `url`, with the same accepted values. Use whichever reads better.').optional(),
+    profiles: z
+      .array(z.string())
+      .max(50)
+      .describe(
+        'Batch mode: 1 to 50 references, mixed freely. One row per input, in input order, each either a resolved profile or {input, error}. Duplicates are billed per row, so deduplicate first.',
+      )
+      .optional(),
+    compact: compactParam('profile'),
+    timeout_ms: PAGING.timeout_ms,
+  };
+
+  const normalizeProfileUrl = async (args: any, extra: any) => {
+    try {
+      const Authorization = await resolveAuthHeader(extra);
+      const headers = apiHeaders(Authorization);
+      const shape = (profile: any) => (args?.compact !== false ? compactProfile(profile) : profile);
+
+      if (Array.isArray(args?.profiles) && args.profiles.length > 0) {
+        const data = await callApi(
+          fetcher,
+          `${apiBase}${V1}/profile/resolve/bulk/`,
+          { method: 'POST', headers, body: JSON.stringify({ profiles: args.profiles }) },
+          timeoutOf(args),
+        );
+        const rows: any[] = Array.isArray(data?.data) ? data.data : [];
+        return result({
+          // The API's own counts, not ours: `resolved` is exactly what was billed.
+          total: data?.meta?.total ?? rows.length,
+          resolved: data?.meta?.resolved ?? rows.filter(r => !r?.error).length,
+          cost: receipt('profile_resolve', data),
+          profiles: rows.map(row => (row?.error ? { input: row.input ?? null, error: row.error } : shape(row))),
+        });
+      }
+
+      const value = args?.url ?? args?.id;
+      if (!value) {
+        return {
+          isError: true,
+          content: [
+            {
+              type: 'text' as const,
+              text: 'Pass `url` (or `id`) for one profile, or `profiles` for a batch of up to 50.',
+            },
+          ],
+        };
+      }
+      const data = await callApi(
+        fetcher,
+        `${apiBase}${V1}/profile/resolve/`,
+        { method: 'POST', headers, body: JSON.stringify({ linkedin_url: value }) },
+        timeoutOf(args),
+      );
+      const profile = data?.data ?? null;
+      return result({
+        found: !!profile,
+        cost: receipt('profile_resolve', data),
+        profile: profile ? shape(profile) : null,
+      });
+    } catch (err: unknown) {
+      return apiError(err);
+    }
+  };
+
+  loggedTool(
+    registrar,
+    'normalize_profile_url',
+    `Converts a Sales Navigator link or an internal LinkedIn ID link (\`/in/ACwAA…\`) into the standard profile URL. Available to accounts with people data access. ${priceTag('profile_resolve')} Also accepts a public profile id or an urn. \`profiles\` (up to 50) converts a batch in one call. The \`id\` it returns is the identifier enrich_lead, generate_email and find_phone accept. Returns the profile URL, ids, name and headline only (no location, company or work history; enrich_lead has those). The numeric member id is not accepted as input; it comes back as \`linkedin_id\`.`,
+    PROFILE_URL_SCHEMA,
+    normalizeProfileUrl,
+  );
+
   loggedTool(
     registrar,
     'resolve_profile',
-    `Reveal who is behind an anonymous LinkedIn profile link. ${priceTag('profile_resolve')} Takes the obfuscated links that Sales Navigator leaves in exports, CRMs and ad platforms (\`linkedin.com/in/ACwAA…\`), plus Sales Navigator lead URLs, bare profile ids and urns, and returns the real profile URL and identity. \`profiles\` (up to 50) resolves a batch in one call. The \`id\` it returns is the identifier enrich_lead, generate_email and find_phone accept, so this is the cheap first step before a full record. Returns identity only (no location, company or work history; enrich_lead has those). The numeric member id is not accepted as input (LinkedIn answers 403 to it); it comes back as \`linkedin_id\`.`,
-    {
-      url: z
-        .string()
-        .describe(
-          'A single LinkedIn person reference: profile URL of any flavour (including /in/ACwAA… and /sales/lead/…), a public identifier, an obfuscated id (ACwAA… or ACoAA…) or an urn. Matched case-insensitively.',
-        )
-        .optional(),
-      id: z.string().describe('Alias for `url`, with the same accepted values. Use whichever reads better.').optional(),
-      profiles: z
-        .array(z.string())
-        .max(50)
-        .describe(
-          'Batch mode: 1–50 references, mixed freely. One row per input, in input order, each either a resolved profile or {input, error}. Duplicates are billed per row, so deduplicate first.',
-        )
-        .optional(),
-      compact: compactParam('profile'),
-      timeout_ms: PAGING.timeout_ms,
-    },
-    async (args, extra) => {
-      try {
-        const Authorization = await resolveAuthHeader(extra);
-        const headers = apiHeaders(Authorization);
-        const shape = (profile: any) => (args?.compact !== false ? compactProfile(profile) : profile);
-
-        if (Array.isArray(args?.profiles) && args.profiles.length > 0) {
-          const data = await callApi(
-            fetcher,
-            `${apiBase}${V1}/profile/resolve/bulk/`,
-            { method: 'POST', headers, body: JSON.stringify({ profiles: args.profiles }) },
-            timeoutOf(args),
-          );
-          const rows: any[] = Array.isArray(data?.data) ? data.data : [];
-          return result({
-            // The API's own counts, not ours: `resolved` is exactly what was billed.
-            total: data?.meta?.total ?? rows.length,
-            resolved: data?.meta?.resolved ?? rows.filter(r => !r?.error).length,
-            cost: receipt('profile_resolve', data),
-            profiles: rows.map(row => (row?.error ? { input: row.input ?? null, error: row.error } : shape(row))),
-          });
-        }
-
-        const value = args?.url ?? args?.id;
-        if (!value) {
-          return {
-            isError: true,
-            content: [
-              {
-                type: 'text' as const,
-                text: 'Pass `url` (or `id`) for one profile, or `profiles` for a batch of up to 50.',
-              },
-            ],
-          };
-        }
-        const data = await callApi(
-          fetcher,
-          `${apiBase}${V1}/profile/resolve/`,
-          { method: 'POST', headers, body: JSON.stringify({ linkedin_url: value }) },
-          timeoutOf(args),
-        );
-        const profile = data?.data ?? null;
-        return result({
-          found: !!profile,
-          cost: receipt('profile_resolve', data),
-          profile: profile ? shape(profile) : null,
-        });
-      } catch (err: unknown) {
-        return apiError(err);
-      }
-    },
+    `Alias of normalize_profile_url, kept for backwards compatibility: the same input, result and price. Available to accounts with people data access. ${priceTag('profile_resolve')}`,
+    PROFILE_URL_SCHEMA,
+    normalizeProfileUrl,
   );
 
   // 11. generate_email
   loggedTool(
     registrar,
     'generate_email',
-    `Find and verify a work email. ${priceTag('email_find')} Identifies the person by lead_id (most accurate), LinkedIn URL or first name, last name and domain. \`candidates\` resolves several people in one call; more than 10 go to an async bulk job instead, which returns a job_id for get_bulk_job. A result's \`email_status\`, when the API sends it, says how sure the address is: \`verified\`; \`catchall_verified\` (the domain accepts any address, but Microsoft, Google or Mimecast confirmed this mailbox); \`catchall_unverified\` ("Probably valid": the domain accepts any address and nobody confirmed the mailbox). A \`catchall_unverified\` address is delivered and not billed: its amount_charged_usd is 0. Tell the user it is a likely address, not a confirmed one.`,
+    GENERATE_EMAIL_DESCRIPTION,
     {
       ...IDENTIFY_LEAD,
       middle_name: z.string().describe('Middle name (optional, improves pattern matching).').optional(),
@@ -1949,7 +2253,9 @@ export function registerTools(server: McpServer, fetcher: Fetcher, apiBase: stri
               middle_name: z.string().optional(),
               domain: z.string().optional(),
             })
-            .describe('One of: {lead_id} | {linkedin_url} | {first_name,last_name,domain}'),
+            .describe(
+              'One of: {first_name,last_name,domain} | {lead_id} | {linkedin_url}; the last two for accounts with people data access.',
+            ),
         )
         .describe('Batch mode. Each entry uses the same identifier rules as the single-person form.')
         .optional(),
@@ -1976,12 +2282,17 @@ export function registerTools(server: McpServer, fetcher: Fetcher, apiBase: stri
             submitted: leads.length,
             ...(batch.length > 50 ? { dropped: batch.length - 50, note: 'Bulk accepts max 50 per request.' } : {}),
             job: data?.meta ?? data,
-            next_step: 'Poll get_bulk_job with job_type:"email_find" and this job_id.',
+            next_step:
+              'Poll get_bulk_job with job_type:"email_find" and this job_id; it waits while the job runs (a minute or two for 50). Do not look these people up with generate_email meanwhile: that charges them twice.',
             cost: receipt('email_find', data),
           });
         }
 
         const targets = batch.length > 0 ? batch : [args];
+        // the first refusal for want of money, whose reason and plan numbers the agent needs (SalesAR, 28.11)
+        let refusal: any = null;
+        // candidates named by lead_id or LinkedIn URL on an account without people data (403 leads_off)
+        let peopleRefused = 0;
         const settled = await Promise.all(
           targets.map(async t => {
             try {
@@ -1995,7 +2306,18 @@ export function registerTools(server: McpServer, fetcher: Fetcher, apiBase: stri
               );
               return { input: body, ...(data?.data ?? {}), amount_charged_usd: data?.meta?.amount_charged ?? null };
             } catch (err: any) {
-              return { input: t, error: String(err?.message ?? err), status: err?.status ?? null };
+              const reason = apiReason(err?.body);
+              const message = apiMessage(err?.body);
+              if (err?.status === 402 && refusal === null) refusal = err;
+              if (isLeadsOff(err)) peopleRefused += 1;
+              return {
+                input: t,
+                error: String(err?.message ?? err),
+                status: err?.status ?? null,
+                detail: err?.detail ?? null,
+                ...(reason ? { reason } : {}),
+                ...(message ? { message } : {}),
+              };
             }
           }),
         );
@@ -2014,6 +2336,18 @@ export function registerTools(server: McpServer, fetcher: Fetcher, apiBase: stri
               : 'per valid email found (a miss is free)',
             ...(probablyValid ? { not_billed_probably_valid: probablyValid } : {}),
           },
+          ...(refusal
+            ? {
+                refused_for_funds: settled.filter((r: any) => r?.status === 402).length,
+                next_step: fundingStep(typeof refusal.body?.error === 'string' ? refusal.body.error : null),
+                ...(refusal.body?.plan_credits ? { plan_credits: refusal.body.plan_credits } : {}),
+              }
+            : peopleRefused
+              ? {
+                  refused_people_data: peopleRefused,
+                  next_step: LEADS_OFF_EMAIL_STEP,
+                }
+              : {}),
           results: settled,
         });
       } catch (err: unknown) {
@@ -2058,7 +2392,7 @@ export function registerTools(server: McpServer, fetcher: Fetcher, apiBase: stri
   loggedTool(
     registrar,
     'find_phone',
-    `Find a phone number for one person. ${priceTag('phone_find')} The most expensive operation here, roughly 20x an email lookup, so it suits people the user has already qualified rather than a whole list. start_bulk_job takes an approved list.`,
+    `Find a phone number for one person. Available to accounts with people data access. ${priceTag('phone_find')} The most expensive operation here, roughly 20x an email lookup, so it suits people the user has already qualified rather than a whole list. start_bulk_job takes an approved list.`,
     {
       ...IDENTIFY_LEAD,
       company: z.string().describe('Company name or domain (name+company mode).').optional(),
@@ -2109,11 +2443,21 @@ export function registerTools(server: McpServer, fetcher: Fetcher, apiBase: stri
     },
   };
 
+  // PRO-2278: a bulk job reports `processed` only when it ends, so an agent polling every few seconds saw
+  // `processed: 0` for a minute, took the job for stuck and looked the same people up live: billed twice.
+  // While a job runs, get_bulk_job waits for it and says plainly that it is running and already paid for.
+  const BULK_RUNNING = new Set(['pending', 'processing']);
+  const BULK_WAIT_DEFAULT_S = 20;
+  const BULK_WAIT_MAX_S = 45;
+  const BULK_RUNNING_STEP =
+    'Still running, not stuck: processed stays 0 until the job ends, and a job of 50 takes a minute or two (realtime enrichment longer). Its cost is already reserved. Do not look the same records up with generate_email, find_phone or enrich_* while it runs: that charges them a second time. Call get_bulk_job again with the same job_id; it waits for the job itself.';
+  const bulkRunning = (data: any) => BULK_RUNNING.has(String(data?.meta?.status ?? ''));
+
   // 14. start_bulk_job
   loggedTool(
     registrar,
     'start_bulk_job',
-    'Submit up to 50 records for asynchronous processing and get a job_id back. Billable at the same per-record rate as the single-record tool, and the whole cost is reserved at submit time: a submitted job keeps running (and charging) even if nobody polls it. Meant for a list the user has approved. get_bulk_job polls it, and a webhook (create_webhook) reports when it finishes.',
+    START_BULK_JOB_DESCRIPTION,
     {
       job_type: z
         .enum(['email_find', 'phone_find', 'enrich_leads', 'enrich_companies'])
@@ -2175,7 +2519,7 @@ export function registerTools(server: McpServer, fetcher: Fetcher, apiBase: stri
           reserved_worst_case_usd: estimate(book, op, items.length),
           reservation_note:
             'The worst case above is reserved now. Records that are not found are refunded; email/phone misses are never charged.',
-          next_step: `Poll get_bulk_job with job_type:"${args.job_type}" and the job_id from job.`,
+          next_step: `Poll get_bulk_job with job_type:"${args.job_type}" and the job_id from job; it waits while the job runs (a minute or two for 50). Do not look the same records up with another tool meanwhile: that charges them twice.`,
         });
       } catch (err: unknown) {
         return apiError(err);
@@ -2187,12 +2531,20 @@ export function registerTools(server: McpServer, fetcher: Fetcher, apiBase: stri
   loggedTool(
     registrar,
     'get_bulk_job',
-    `Status and results of a bulk job. ${priceTag('count_database')} Polling is free (the work was billed at submit time); a few seconds between polls is enough.`,
+    `Status and results of a bulk job. ${priceTag('count_database')} Polling is free (the work was billed at submit time). While the job runs, this call waits for it up to wait_seconds before answering. processed stays 0 until the job ends, and a job of 50 takes a minute or two (realtime enrichment longer). Looking the same records up with another tool while the job runs charges them twice.`,
     {
       job_type: z
         .enum(['email_find', 'phone_find', 'enrich_leads', 'enrich_companies'])
         .describe('Same job_type used at submit.'),
       job_id: z.string().describe('job_id returned by start_bulk_job.'),
+      wait_seconds: z
+        .number()
+        .min(0)
+        .max(BULK_WAIT_MAX_S)
+        .describe(
+          `How long to wait for a running job before answering. Default ${BULK_WAIT_DEFAULT_S}; 0 answers at once.`,
+        )
+        .optional(),
       timeout_ms: PAGING.timeout_ms,
     },
     async (args, extra) => {
@@ -2201,17 +2553,41 @@ export function registerTools(server: McpServer, fetcher: Fetcher, apiBase: stri
         const headers = apiHeaders(Authorization);
         const route = BULK_ROUTES[args.job_type];
         if (!route) throw Object.assign(new Error(`Unknown job_type: ${args.job_type}`), { status: 400 });
-        const data = await callApi(
-          fetcher,
-          `${apiBase}${route.status}${encodeURIComponent(args.job_id)}/`,
-          { method: 'GET', headers },
-          timeoutOf(args),
-        );
+        const status = () =>
+          callApi(
+            fetcher,
+            `${apiBase}${route.status}${encodeURIComponent(args.job_id)}/`,
+            { method: 'GET', headers },
+            timeoutOf(args),
+          );
+        const waitS = Math.min(BULK_WAIT_MAX_S, Math.max(0, Number(args?.wait_seconds ?? BULK_WAIT_DEFAULT_S) || 0));
+        const pollMs = Math.max(10, Number(process.env.MCP_BULK_POLL_MS || '3000'));
+        const started = Date.now();
+        const deadline = started + waitS * 1000;
+        let data = await status();
+        if (bulkRunning(data) && waitS > 0) {
+          data = await withProgress(extra, 'get_bulk_job', async () => {
+            let latest = data;
+            while (bulkRunning(latest) && Date.now() < deadline) {
+              await new Promise(resolve => setTimeout(resolve, Math.min(pollMs, Math.max(0, deadline - Date.now()))));
+              latest = await status();
+            }
+            return latest;
+          });
+        }
+        const running = bulkRunning(data);
         return result({
           job_type: args.job_type,
           job_id: args.job_id,
           job: data?.meta ?? null,
           results: data?.data ?? null,
+          ...(running
+            ? {
+                still_running: true,
+                waited_seconds: Math.round((Date.now() - started) / 1000),
+                next_step: BULK_RUNNING_STEP,
+              }
+            : {}),
           cost: { operation: 'bulk_status', amount_charged_usd: 0, billed: 'polling is free' },
         });
       } catch (err: unknown) {
@@ -2329,7 +2705,7 @@ export function registerTools(server: McpServer, fetcher: Fetcher, apiBase: stri
   loggedTool(
     registrar,
     'create_webhook',
-    `Register a URL that receives bulk-job completion events, so scheduled or unattended workflows are notified instead of polling. Each event carries the job's results (emails, phone numbers or records) in its body. ${WEBHOOK_FREE}`,
+    `Register a URL that receives bulk-job completion events, so scheduled or unattended workflows are notified instead of polling. Each event carries the job's results (the emails or records it found) in its body. ${WEBHOOK_FREE}`,
     {
       url: z
         .string()
@@ -2448,13 +2824,39 @@ export function registerTools(server: McpServer, fetcher: Fetcher, apiBase: stri
     priceBook: (authorization, headers) => priceBook(authorization, headers),
   });
   registerPrompts(server);
+
+  // What each account lists (PRO-2526): one free users/me per credential, cached.
+  // A credential that cannot be read, or an API that does not answer, keeps the
+  // full list; the API refuses people calls on its own (403 leads_off).
+  const descriptionSearch = createDescriptionSearchAccess(fetcher, apiBase);
+  const askFor = (ask: (authorization: string) => Promise<boolean | null>) => async (ctx: unknown) => {
+    try {
+      return await ask(await resolveAuthHeader(ctx));
+    } catch {
+      return null;
+    }
+  };
+  installAccountView(server, askFor(access.leadsOff), askFor(descriptionSearch.isOpen), {
+    generate_email: GENERATE_EMAIL_LEADS_OFF,
+    start_bulk_job: START_BULK_JOB_LEADS_OFF,
+  });
 }
 
 /**
  * "You found N matches — here is what the next step costs." Quoted at the
  * account's own rates, for the row counts an agent actually picks.
  */
-function estimateBlock(book: PriceBook, mode: 'database' | 'realtime', count: unknown) {
+/**
+ * Prices for the step after a count. `people: false` (an account without people data,
+ * count_companies only) leaves out the preview and phone prices: those tools are not
+ * listed for it.
+ */
+function estimateBlock(
+  book: PriceBook,
+  mode: 'database' | 'realtime',
+  count: unknown,
+  { people = true }: { people?: boolean } = {},
+) {
   const searchOp: Operation = mode === 'database' ? 'search_database' : 'search_realtime';
   const rows = [10, 25, 100];
   const total = typeof count === 'number' ? count : null;
@@ -2469,9 +2871,9 @@ function estimateBlock(book: PriceBook, mode: 'database' | 'realtime', count: un
       : {}),
     search_usd_per_row: round(book.prices[searchOp]),
     search_cost_for: Object.fromEntries(rows.map(n => [`${n}_rows`, estimate(book, searchOp, n)])),
-    preview_usd_per_row: round(book.prices.preview),
+    ...(people ? { preview_usd_per_row: round(book.prices.preview) } : {}),
     email_usd_per_valid_email: round(book.prices.email_find),
-    phone_usd_per_found_phone: round(book.prices.phone_find),
+    ...(people ? { phone_usd_per_found_phone: round(book.prices.phone_find) } : {}),
     ...(total != null && total > 0
       ? { all_matches_would_cost_usd: estimate(book, searchOp, total), all_matches_rows: total }
       : {}),

@@ -2,6 +2,12 @@
 // logging modules read. Not a *.test.ts file, so the test runner does not pick it
 // up as a suite.
 
+import { CHOSEN_ACCOUNT_TOOLS } from '../src/access.ts';
+import { TOOL_ORDER } from '../src/tool-meta.ts';
+
+/** What tools/list holds for an account the API opened none of the chosen-account tools for. */
+export const LISTED_TOOLS = TOOL_ORDER.filter(name => !CHOSEN_ACCOUNT_TOOLS.has(name));
+
 export type EnvPatch = Record<string, string | undefined>;
 
 export function setEnv(patch: EnvPatch): void {

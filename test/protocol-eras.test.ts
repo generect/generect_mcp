@@ -3,9 +3,10 @@ import assert from 'node:assert/strict';
 import { Client } from '@modelcontextprotocol/client';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
 import { createMcpHandler } from '@modelcontextprotocol/server';
-import { createMcpServer, LIST_CACHE } from '../src/mcp-server.ts';
+import { createMcpServer, ACCOUNT_LIST_CACHE } from '../src/mcp-server.ts';
 import { resetPriceBookCache } from '../src/pricing.ts';
 import { TOOL_ORDER } from '../src/tool-meta.ts';
+import { LISTED_TOOLS } from './helpers.ts';
 
 // The same server factory production uses, behind the SDK's HTTP entry, driven by
 // the SDK's own client in both protocol eras. What must hold in each:
@@ -60,9 +61,9 @@ for (const [era, mode, expected] of [
       assert.equal(negotiated(client), expected);
       const listed = await client.listTools();
       const names = listed.tools.map(t => t.name);
-      assert.equal(names.length, TOOL_ORDER.length);
+      assert.equal(names.length, LISTED_TOOLS.length);
       assert.deepEqual(
-        names.slice(0, TOOL_ORDER.length),
+        names.slice(0, LISTED_TOOLS.length),
         TOOL_ORDER.filter(n => names.includes(n)),
       );
 
@@ -78,6 +79,7 @@ for (const [era, mode, expected] of [
   });
 }
 
+// The tool list depends on the account since 0.16.0 (PRO-2526): private, and no longer than the server's own answer.
 test('protocol 2026-07-28: the negotiated revision is the new one, with the list cache hint', async () => {
   const { handler } = setup();
   const client = await connect(handler, { pin: '2026-07-28' }, 'k');
@@ -85,8 +87,8 @@ test('protocol 2026-07-28: the negotiated revision is the new one, with the list
     assert.equal(negotiated(client), '2026-07-28');
     const listed: any = await client.listTools();
     const hint = listed.ttlMs !== undefined ? listed : (listed._meta?.['io.modelcontextprotocol/cache'] ?? listed);
-    assert.equal(hint.ttlMs, LIST_CACHE.ttlMs);
-    assert.equal(hint.cacheScope, LIST_CACHE.cacheScope);
+    assert.equal(hint.ttlMs, ACCOUNT_LIST_CACHE.ttlMs);
+    assert.equal(hint.cacheScope, 'private');
   } finally {
     await client.close();
     await handler.close();

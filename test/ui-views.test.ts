@@ -368,3 +368,17 @@ test('balance: a contract account\'s own prices are "Your prices"', () => {
     /Your prices/,
   );
 });
+
+test('companies: no "Find decision makers" for an account without people data (PRO-2526)', () => {
+  const companies = { companies: [{ name: 'Acme', industry: 'Software Development', location: 'Berlin, Germany' }] };
+  for (const fullscreen of [false, true]) {
+    const ui = { fullscreen, canFullscreen: true };
+    assert.match(companiesView({}, companies, ui), /people-at-companies/, 'shown by default');
+    assert.doesNotMatch(companiesView({}, { ...companies, people_data: false }, ui), /people-at-companies|decision makers/i);
+  }
+  const company = { found: true, company: { name: 'Acme', website: 'acme.test' } };
+  assert.match(profileView('enrich_company', company, {}), /people-at-company/);
+  const covered = profileView('enrich_company', { ...company, people_data: false }, {});
+  assert.doesNotMatch(covered, /people-at-company|decision makers/i);
+  assert.match(covered, /data-action="open-link"/, 'the website button stays');
+});

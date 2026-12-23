@@ -45,6 +45,8 @@ const COST = z
     amount_charged_usd: z.number().nullable().optional(),
     billed: z.string().optional(),
     note: z.string().optional(),
+    // generate_email: "Probably valid" addresses delivered free (PRO-2027, on in production since 01.12).
+    not_billed_probably_valid: z.number().optional(),
   })
   .optional();
 
@@ -91,11 +93,18 @@ const SEARCH_OUTPUT: z.ZodRawShape = {
   api_returned_more_than_requested: z.number().optional(),
   note: z.string().optional(),
   spend_guard: z.any().optional(),
+  // Why nothing was sent: detail "thin" asked in realtime mode (notSent in src/tools.ts).
+  why: z.string().optional(),
   // Free thin tier (thinFacts in src/tools.ts).
   detail: z.string().optional(),
   free_tier: z.any().optional(),
   thin_note: z.string().optional(),
   thin_unavailable: z.string().optional(),
+  // A credit plan's free full rows this week (weeklyFacts in src/tools.ts, api_parser PRO-2230).
+  weekly_search_rows: z.any().optional(),
+  weekly_note: z.string().optional(),
+  // false on an account without people data (PRO-2526): the company view offers no people search then.
+  people_data: z.boolean().optional(),
 };
 
 const RECORD_OUTPUT: z.ZodRawShape = {
@@ -104,6 +113,7 @@ const RECORD_OUTPUT: z.ZodRawShape = {
   mode: z.string().optional(),
   lead: z.any().optional(),
   company: z.any().optional(),
+  people_data: z.boolean().optional(),
 };
 
 /** Changes state on Generect's side but removes nothing. */
@@ -119,6 +129,17 @@ const WEBHOOK_OUTPUT: z.ZodRawShape = {
 /** Reads data but can charge the balance: not read-only, and not destructive either. */
 const PAID = { readOnlyHint: false, destructiveHint: false, openWorldHint: true } as const;
 const FREE_READ_ONLY = { readOnlyHint: true, idempotentHint: true, openWorldHint: true } as const;
+
+const PROFILE_URL_OUTPUT = {
+  ...COMMON,
+  // one `url`
+  found: z.boolean().optional(),
+  profile: z.any().optional(),
+  // a `profiles` batch
+  total: z.number().optional(),
+  resolved: z.any().optional(),
+  profiles: z.array(z.any()).optional(),
+};
 
 export const TOOL_META: Record<string, ToolMeta> = {
   // ---- free ----
@@ -147,6 +168,8 @@ export const TOOL_META: Record<string, ToolMeta> = {
       recent_transactions: z.any().optional(),
       usage: z.any().optional(),
       token_analytics: z.any().optional(),
+      // The credit plan in its own credits; null off a plan (api_parser PRO-2230).
+      plan_credits: z.any().optional(),
     },
   },
   get_bulk_job: {
@@ -158,6 +181,10 @@ export const TOOL_META: Record<string, ToolMeta> = {
       job_id: z.string().optional(),
       job: z.any().optional(),
       results: z.any().optional(),
+      // While the job runs, after waiting for it (PRO-2278).
+      still_running: z.boolean().optional(),
+      waited_seconds: z.number().optional(),
+      next_step: z.string().optional(),
     },
   },
   health: {
@@ -199,6 +226,26 @@ export const TOOL_META: Record<string, ToolMeta> = {
     annotations: PAID,
     outputSchema: SEARCH_OUTPUT,
   },
+  // PAID though it charges nothing yet: the API sets the price, and a tool that may
+  // start to charge must already be one the host asks about.
+  ai_company_search: {
+    title: 'AI company search',
+    annotations: PAID,
+    outputSchema: {
+      ...COMMON,
+      request_id: z.string().optional(),
+      // ok | degraded (less precise) | declined (not a company search, see message)
+      status: z.string().optional(),
+      message: z.string().optional(),
+      returned: z.number().optional(),
+      companies: z.any().optional(),
+      filters: z.any().optional(),
+      not_applied: z.any().optional(),
+      warnings: z.any().optional(),
+      not_checked: z.string().optional(),
+      next_page_args: z.any().optional(),
+    },
+  },
   preview_leads: {
     title: 'Preview leads (cheapest paid look)',
     annotations: PAID,
@@ -211,18 +258,16 @@ export const TOOL_META: Record<string, ToolMeta> = {
     annotations: PAID,
     outputSchema: RECORD_OUTPUT,
   },
-  resolve_profile: {
-    title: 'Resolve an anonymous LinkedIn link',
+  normalize_profile_url: {
+    title: 'Normalize a LinkedIn profile URL',
     annotations: PAID,
-    outputSchema: {
-      ...COMMON,
-      // one `url`
-      found: z.boolean().optional(),
-      profile: z.any().optional(),
-      // a `profiles` batch
-      resolved: z.any().optional(),
-      profiles: z.array(z.any()).optional(),
-    },
+    outputSchema: PROFILE_URL_OUTPUT,
+  },
+  // The name normalize_profile_url had until 0.15.0 (PRO-2469), kept so existing clients keep working.
+  resolve_profile: {
+    title: 'Normalize a LinkedIn profile URL (alias)',
+    annotations: PAID,
+    outputSchema: PROFILE_URL_OUTPUT,
   },
   generate_email: {
     title: 'Find a verified work email',
@@ -234,8 +279,15 @@ export const TOOL_META: Record<string, ToolMeta> = {
       mode: z.string().optional(),
       submitted: z.number().optional(),
       dropped: z.number().optional(),
+      // Why `dropped`: the bulk endpoint takes 50 candidates at most.
+      note: z.string().optional(),
       job: z.any().optional(),
       next_step: z.string().optional(),
+      // Candidates refused for want of credits or money, and the plan they ran out on (api_parser PRO-2230).
+      refused_for_funds: z.number().optional(),
+      plan_credits: z.any().optional(),
+      // Candidates named by lead_id or LinkedIn URL on an account without people data (403 leads_off, PRO-2526).
+      refused_people_data: z.number().optional(),
     },
   },
   validate_email: {
@@ -261,6 +313,9 @@ export const TOOL_META: Record<string, ToolMeta> = {
       reserved_worst_case_usd: z.number().optional(),
       reservation_note: z.string().optional(),
       next_step: z.string().optional(),
+      // A job above the per-call spend ceiling is not submitted (spendCeiling in src/tools.ts).
+      status: z.string().optional(),
+      spend_guard: z.any().optional(),
     },
   },
 };
@@ -274,10 +329,12 @@ export const TOOL_ORDER: readonly string[] = [
   'preview_leads',
   'search_leads',
   'search_companies',
-  'resolve_profile',
+  'ai_company_search',
+  'normalize_profile_url',
   'enrich_lead',
   'enrich_company',
   'get_lead_by_url',
+  'resolve_profile',
   'generate_email',
   'validate_email',
   'find_phone',

@@ -1,11 +1,44 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { z } from 'zod';
+import { Client } from '@modelcontextprotocol/client';
+import { AjvJsonSchemaValidator } from '@modelcontextprotocol/client/validators/ajv';
+import { InMemoryTransport } from '@modelcontextprotocol/server';
 import { registerTools } from '../src/tools.ts';
 import { registerResources } from '../src/resources.ts';
+import { createMcpServer } from '../src/mcp-server.ts';
 import { ctxWith } from './helpers-ctx.ts';
 import { resetPriceBookCache, listPrice, type Operation } from '../src/pricing.ts';
 import { TOOL_META, TOOL_ORDER } from '../src/tool-meta.ts';
+import { DESCRIPTION_SEARCH_PATH } from '../src/access.ts';
+
+// A client checks every successful result against the JSON Schema that tools/list publishes, and
+// that schema has additionalProperties: false on every object, nested ones included. A key the
+// schema does not list is a protocol error in Claude, and on a paid call the API has already
+// charged. z.strictObject(shape) is strict at the top level only, so it let a stray key inside `cost`
+// through (PRO-2027's not_billed_probably_valid, found on 03.12). This checks the way the SDK
+// client does: the published schema, the client's own validator.
+let publishedOutputSchemas: Promise<Map<string, any>> | undefined;
+async function clientRejects(name: string, structuredContent: unknown): Promise<string | null> {
+  publishedOutputSchemas ??= (async () => {
+    // An account that has everything: the people data (users/me fails, so the list stays whole)
+    // and the company search by description (a GET is answered 405).
+    const api = (async (url: string) =>
+      new Response('{}', { status: String(url).endsWith(DESCRIPTION_SEARCH_PATH) ? 405 : 500 })) as unknown as typeof fetch;
+    const server = createMcpServer(api, 'https://api.example.test', 'k');
+    const [a, b] = InMemoryTransport.createLinkedPair();
+    await server.connect(a);
+    const client = new Client({ name: 'output-schema-test', version: '0' });
+    await client.connect(b);
+    const { tools } = await client.listTools();
+    await client.close();
+    return new Map(tools.map(t => [t.name, t.outputSchema]));
+  })();
+  const schema = (await publishedOutputSchemas).get(name);
+  assert.ok(schema, `${name} publishes no outputSchema`);
+  const verdict = new AjvJsonSchemaValidator().getValidator(schema)(structuredContent);
+  return verdict.valid ? null : (verdict.errorMessage ?? 'does not match');
+}
 
 // Register the tools against a fake McpServer that captures handlers, and a fake
 // fetcher driven by URL matchers. This exercises the real args -> Generect-API
@@ -544,6 +577,104 @@ test('get_bulk_job: polling is free and hits the shared status path', async () =
   assert.equal(r.job.status, 'completed');
 });
 
+// PRO-2278: an email job reports processed only when it ends; an agent that saw `processed: 0` for 12 s
+// took it for stuck and looked the same 30 people up live, so the plan paid twice.
+async function withFastPolls<T>(work: () => Promise<T>): Promise<T> {
+  const before = process.env.MCP_BULK_POLL_MS;
+  process.env.MCP_BULK_POLL_MS = '20';
+  try {
+    return await work();
+  } finally {
+    if (before === undefined) delete process.env.MCP_BULK_POLL_MS;
+    else process.env.MCP_BULK_POLL_MS = before;
+  }
+}
+
+test('get_bulk_job: a running job is waited for, and the answer is the finished job', async () => {
+  let polls = 0;
+  const { tools, calls } = harness([
+    TIER_ROUTE,
+    {
+      match: /email\/find\/bulk\/job-9/,
+      respond: () =>
+        ++polls < 3
+          ? { body: { data: null, meta: { job_id: 'job-9', status: 'processing', total: 30, processed: 0 } } }
+          : {
+              body: {
+                data: [{ email: 'a@b.com' }],
+                meta: { job_id: 'job-9', status: 'completed', total: 30, processed: 30 },
+              },
+            },
+    },
+  ]);
+  const r = out(await withFastPolls(() => tools.get_bulk_job({ job_type: 'email_find', job_id: 'job-9' }, EXTRA)));
+  assert.equal(calls.filter(c => /bulk/.test(c.url)).length, 3);
+  assert.equal(r.job.status, 'completed');
+  assert.deepEqual(r.results, [{ email: 'a@b.com' }]);
+  assert.equal(r.still_running, undefined);
+  assert.equal(r.next_step, undefined);
+  assert.equal(await clientRejects('get_bulk_job', r), null);
+});
+
+test('get_bulk_job: a job still running says it is not stuck, already paid, and not to be repeated', async () => {
+  const { tools } = harness([
+    TIER_ROUTE,
+    {
+      match: /email\/find\/bulk\/job-9/,
+      body: { data: null, meta: { job_id: 'job-9', status: 'processing', total: 30, processed: 0 } },
+    },
+  ]);
+  const r = out(
+    await withFastPolls(() => tools.get_bulk_job({ job_type: 'email_find', job_id: 'job-9', wait_seconds: 1 }, EXTRA)),
+  );
+  assert.equal(r.still_running, true);
+  assert.equal(r.job.processed, 0);
+  assert.match(r.next_step, /not stuck/);
+  assert.match(r.next_step, /charges them a second time/);
+  assert.match(r.next_step, /get_bulk_job/);
+  assert.equal(await clientRejects('get_bulk_job', r), null);
+});
+
+test('get_bulk_job: wait_seconds 0 answers at once', async () => {
+  const { tools, calls } = harness([
+    TIER_ROUTE,
+    { match: /phone\/find\/bulk\/job-7/, body: { data: null, meta: { job_id: 'job-7', status: 'pending' } } },
+  ]);
+  const r = out(await tools.get_bulk_job({ job_type: 'phone_find', job_id: 'job-7', wait_seconds: 0 }, EXTRA));
+  assert.equal(calls.filter(c => /bulk/.test(c.url)).length, 1);
+  assert.equal(r.still_running, true);
+  assert.equal(r.waited_seconds, 0);
+});
+
+test('get_bulk_job: a job that failed is returned at once, without a wait', async () => {
+  const { tools, calls } = harness([
+    TIER_ROUTE,
+    {
+      match: /email\/find\/bulk\/job-9/,
+      body: { data: null, meta: { job_id: 'job-9', status: 'error', error: 'Insufficient funds in the account.' } },
+    },
+  ]);
+  const r = out(await tools.get_bulk_job({ job_type: 'email_find', job_id: 'job-9' }, EXTRA));
+  assert.equal(calls.filter(c => /bulk/.test(c.url)).length, 1);
+  assert.equal(r.job.status, 'error');
+  assert.equal(r.still_running, undefined);
+});
+
+test('start_bulk_job and the bulk branch of generate_email warn against looking the same people up again', async () => {
+  const { tools } = harness([
+    TIER_ROUTE,
+    { match: /email\/find\/bulk/, body: { data: null, meta: { job_id: 'job-9', status: 'pending' } } },
+  ]);
+  const started = out(await tools.start_bulk_job({ job_type: 'email_find', items: [{ lead_id: 'a' }] }, EXTRA));
+  assert.match(started.next_step, /charges them twice/);
+  const candidates = Array.from({ length: 11 }, (_, i) => ({ lead_id: `id-${i}` }));
+  const viaEmail = out(await tools.generate_email({ candidates }, EXTRA));
+  assert.equal(viaEmail.mode, 'bulk');
+  assert.match(viaEmail.next_step, /charges them twice/);
+  assert.equal(await clientRejects('start_bulk_job', started), null);
+  assert.equal(await clientRejects('generate_email', viaEmail), null);
+});
+
 test('webhooks: one tool per operation, each hitting its own method and path', async () => {
   const { tools, calls } = harness([TIER_ROUTE, { match: /webhooks/, body: { data: { id: 'wh_1' } } }]);
   // Validation happens before anything is sent.
@@ -707,7 +838,7 @@ test('search_companies reports the removed fallback_from_leads flag', async () =
 });
 
 // ---------------------------------------------------------------------------
-// resolve_profile — reveal who is behind an obfuscated /in/ACwAA… link
+// normalize_profile_url (resolve_profile until 0.15.0): a Sales Navigator or internal-id link to the standard profile URL
 // ---------------------------------------------------------------------------
 
 const RESOLVED = {
@@ -733,9 +864,9 @@ const RESOLVE_ONE: Route = {
   body: { data: RESOLVED, meta: { amount_charged: 0.0005 } },
 };
 
-test('resolve_profile: posts the reference to the single endpoint and reports the API charge', async () => {
+test('normalize_profile_url: posts the reference to the single endpoint and reports the API charge', async () => {
   const { tools, calls } = harness([TIER_ROUTE, RESOLVE_ONE]);
-  const r = out(await tools.resolve_profile({ url: 'https://www.linkedin.com/in/ACwAAA0pmqQBms' }, EXTRA));
+  const r = out(await tools.normalize_profile_url({ url: 'https://www.linkedin.com/in/ACwAAA0pmqQBms' }, EXTRA));
   const call = calls.find(c => /profile\/resolve/.test(c.url))!;
   assert.equal(call.url, 'https://api.test/api/v1/profile/resolve/');
   assert.deepEqual(call.body, { linkedin_url: 'https://www.linkedin.com/in/ACwAAA0pmqQBms' });
@@ -746,25 +877,25 @@ test('resolve_profile: posts the reference to the single endpoint and reports th
   assert.equal(r.cost.operation, 'profile_resolve');
 });
 
-test('resolve_profile: `id` is an alias for `url`, not a separate field the API sees', async () => {
+test('normalize_profile_url: `id` is an alias for `url`, not a separate field the API sees', async () => {
   const { tools, calls } = harness([TIER_ROUTE, RESOLVE_ONE]);
-  await tools.resolve_profile({ id: 'oleg-zaremba' }, EXTRA);
+  await tools.normalize_profile_url({ id: 'oleg-zaremba' }, EXTRA);
   const call = calls.find(c => /profile\/resolve/.test(c.url))!;
   assert.deepEqual(call.body, { linkedin_url: 'oleg-zaremba' });
 });
 
-test('resolve_profile: compact drops the expiring photo URLs; compact false keeps the raw record', async () => {
+test('normalize_profile_url: compact drops the expiring photo URLs; compact false keeps the raw record', async () => {
   const { tools } = harness([TIER_ROUTE, RESOLVE_ONE]);
-  const compact = out(await tools.resolve_profile({ url: 'x' }, EXTRA));
+  const compact = out(await tools.normalize_profile_url({ url: 'x' }, EXTRA));
   assert.ok(!('profile_photo' in compact.profile), 'signed photo URLs expire — not worth the tokens by default');
   assert.ok(!('sales_id' in compact.profile), 'duplicate of id');
 
   const { tools: tools2 } = harness([TIER_ROUTE, RESOLVE_ONE]);
-  const raw = out(await tools2.resolve_profile({ url: 'x', compact: false }, EXTRA));
+  const raw = out(await tools2.normalize_profile_url({ url: 'x', compact: false }, EXTRA));
   assert.equal(raw.profile.profile_photo, RESOLVED.profile_photo);
 });
 
-test('resolve_profile: a batch goes to the bulk endpoint and keeps error rows in place', async () => {
+test('normalize_profile_url: a batch goes to the bulk endpoint and keeps error rows in place', async () => {
   const { tools, calls } = harness([
     TIER_ROUTE,
     {
@@ -776,7 +907,7 @@ test('resolve_profile: a batch goes to the bulk endpoint and keeps error rows in
     },
   ]);
   const r = out(
-    await tools.resolve_profile(
+    await tools.normalize_profile_url(
       { profiles: ['https://www.linkedin.com/in/ACwAAA0pmqQBms', 'not a linkedin reference'] },
       EXTRA,
     ),
@@ -793,31 +924,57 @@ test('resolve_profile: a batch goes to the bulk endpoint and keeps error rows in
   assert.deepEqual(r.profiles[1], { input: 'not a linkedin reference', error: 'Not a LinkedIn profile URL or id.' });
 });
 
-test('resolve_profile: with no reference at all it asks, without spending a request', async () => {
+test('normalize_profile_url: with no reference at all it asks, without spending a request', async () => {
   const { tools, calls } = harness([TIER_ROUTE, RESOLVE_ONE]);
-  const r = await tools.resolve_profile({}, EXTRA);
+  const r = await tools.normalize_profile_url({}, EXTRA);
   assert.equal(r.isError, true);
   assert.match(r.content[0].text, /profiles/);
   assert.ok(!calls.some(c => /profile\/resolve/.test(c.url)), 'must not call the API without a reference');
 });
 
-test('resolve_profile: an empty batch is not silently sent as a batch', async () => {
+test('normalize_profile_url: an empty batch is not silently sent as a batch', async () => {
   const { tools, calls } = harness([TIER_ROUTE, RESOLVE_ONE]);
-  const r = await tools.resolve_profile({ profiles: [] }, EXTRA);
+  const r = await tools.normalize_profile_url({ profiles: [] }, EXTRA);
   assert.equal(r.isError, true);
   assert.ok(!calls.some(c => /bulk/.test(c.url)));
 });
 
-test('resolve_profile: the price survives a tier that does not list this service type', async () => {
+test('normalize_profile_url: the price survives a tier that does not list this service type', async () => {
   // The backend seeds no ServicePrice row for api_profile_resolve, so the tier
   // endpoint has no field for it — the list price must still be the real one.
   const { tools } = harness([
     TIER_ROUTE,
     { match: /\/profile\/resolve\/$/, body: { data: RESOLVED, meta: { amount_charged: 0.0005 } } },
   ]);
-  const r = out(await tools.resolve_profile({ url: 'x' }, EXTRA));
+  const r = out(await tools.normalize_profile_url({ url: 'x' }, EXTRA));
   assert.equal(r.cost.amount_charged_usd, 0.0005, 'the receipt always quotes the biller, never our arithmetic');
   assert.match(r.cost.billed, /per resolved profile/i);
+});
+
+test('resolve_profile: still works as an alias, with the same request, result and price (PRO-2469)', async () => {
+  const one = harness([TIER_ROUTE, RESOLVE_ONE]);
+  const viaNew = out(await one.tools.normalize_profile_url({ url: 'https://www.linkedin.com/in/ACwAAA0pmqQBms' }, EXTRA));
+  const two = harness([TIER_ROUTE, RESOLVE_ONE]);
+  const viaOld = out(await two.tools.resolve_profile({ url: 'https://www.linkedin.com/in/ACwAAA0pmqQBms' }, EXTRA));
+  assert.deepEqual(viaOld, viaNew);
+  const oldCall = two.calls.find(c => /profile\/resolve/.test(c.url))!;
+  const newCall = one.calls.find(c => /profile\/resolve/.test(c.url))!;
+  assert.equal(oldCall.url, newCall.url);
+  assert.deepEqual(oldCall.body, newCall.body);
+});
+
+test('normalize_profile_url and its alias publish the same input schema, and neither describes de-anonymising anyone', () => {
+  const configs: Record<string, any> = {};
+  const server: any = { registerTool: (name: string, config: any) => (configs[name] = config) };
+  registerTools(server, (async () => new Response('{}')) as any, 'https://api.test', '');
+  const shape = (n: string) => Object.keys(configs[n].inputSchema.shape ?? configs[n].inputSchema).sort();
+  assert.deepEqual(shape('resolve_profile'), shape('normalize_profile_url'));
+  assert.match(configs.normalize_profile_url.description, /^Converts a Sales Navigator link or an internal LinkedIn ID link/);
+  assert.match(configs.resolve_profile.description, /^Alias of normalize_profile_url/);
+  for (const name of ['normalize_profile_url', 'resolve_profile']) {
+    const text = [configs[name].description, configs[name].title, JSON.stringify(configs[name].inputSchema)].join(' ');
+    assert.doesNotMatch(text, /reveal|anonymous|obfuscated|who is behind|live LinkedIn/i, name);
+  }
 });
 
 // ---------------------------------------------------------------------------
@@ -1073,6 +1230,8 @@ test("every successful payload validates against the tool's own output schema", 
     preview_leads: { job_titles: ['CEO'] },
     search_leads: { job_titles: ['CEO'] },
     search_companies: { industries: ['Software Development'] },
+    ai_company_search: { query: 'cheese makers in France' },
+    normalize_profile_url: { url: 'https://www.linkedin.com/in/ACwAAA1' },
     resolve_profile: { url: 'https://www.linkedin.com/in/ACwAAA1' },
     enrich_lead: { id: 'ACwAAA1' },
     enrich_company: { domain: 'stripe.com' },
@@ -1081,7 +1240,7 @@ test("every successful payload validates against the tool's own output schema", 
     validate_email: { emails: ['a@b.com'] },
     find_phone: { lead_id: 'ACwAAA1' },
     start_bulk_job: { job_type: 'email_find', items: [{ lead_id: 'a' }] },
-    get_bulk_job: { job_type: 'email_find', job_id: 'j' },
+    get_bulk_job: { job_type: 'email_find', job_id: 'j', wait_seconds: 0 },
     list_webhooks: {},
     create_webhook: { url: 'https://x.test/hook', events: ['email.find.bulk.completed'] },
     update_webhook: { id: 'wh_1', url: 'https://x.test/hook' },
@@ -1093,13 +1252,8 @@ test("every successful payload validates against the tool's own output schema", 
     assert.ok(ARGS[name], `no probe args for ${name}`);
     const res: any = await tools[name](ARGS[name], EXTRA);
     if (res?.isError) continue; // the SDK skips validation on error results
-    // Strict, as clients see it: the published JSON Schema has additionalProperties: false.
-    const schema = z.strictObject(TOOL_META[name].outputSchema);
-    const parsed = schema.safeParse(res.structuredContent);
-    assert.ok(
-      parsed.success,
-      `${name} payload does not match its outputSchema: ${JSON.stringify(parsed.success ? {} : parsed.error.issues)}`,
-    );
+    const rejected = await clientRejects(name, res.structuredContent);
+    assert.equal(rejected, null, `${name} payload does not match its outputSchema`);
   }
 });
 
@@ -1215,21 +1369,67 @@ test('search_leads: realtime without an explicit detail stays full and billed', 
   assert.ok(!('detail' in calls.find(c => /search/.test(c.url))!.body));
 });
 
-test('search_leads: two-level searches never send detail (company-leads has no thin tier)', async () => {
+test('search_leads: a two-level search is thin and free by default too (api_parser PRO-2230)', async () => {
   const { tools, calls } = harness([
     TIER_ROUTE,
-    { match: /company-leads/, body: { data: { leads: [LEAD_ROW] }, meta: { amount_charged: 0.01 } } },
+    {
+      match: /search\/database\/company-leads\//,
+      body: { data: { leads: [THIN_LEAD], results_count: 1 }, meta: { amount_charged: 0, free_tier: FREE_TIER } },
+    },
   ]);
-  await tools.search_leads({ job_titles: ['CEO'], company_filters: { industries: ['Software Development'] } }, EXTRA);
-  const call = calls.find(c => /company-leads/.test(c.url))!;
-  assert.ok(!('detail' in call.body));
-  const refused = out(
+  const r = out(
     await tools.search_leads(
-      { job_titles: ['CEO'], company_filters: { industries: ['Software Development'] }, detail: 'thin' },
+      { job_titles: ['CTO'], company_filters: { company_names: ['Stripe', 'Revolut', 'Wise'] } },
       EXTRA,
     ),
   );
-  assert.equal(refused.status, 'not_sent');
+  const call = calls.find(c => /company-leads/.test(c.url))!;
+  assert.equal(call.body.detail, 'thin');
+  assert.deepEqual(call.body.company_search_criteria, { company_names: ['Stripe', 'Revolut', 'Wise'] });
+  assert.equal(r.cost.operation, 'search_thin');
+  assert.equal(r.detail, 'thin');
+});
+
+test('search_leads: company-leads without the thin tier falls back to full rows, as before', async () => {
+  const { tools, calls } = harness([
+    TIER_ROUTE,
+    {
+      match: /search\/database\/company-leads\//,
+      respond: body =>
+        body?.detail === 'thin'
+          ? {
+              status: 400,
+              body: {
+                status: 'error',
+                status_code: 400,
+                detail: { detail: ['`detail` is not a supported field for database company-leads search.'] },
+              },
+            }
+          : { body: { data: { leads: [LEAD_ROW] }, meta: { amount_charged: 0.01 } } },
+    },
+  ]);
+  const r = out(
+    await tools.search_leads({ job_titles: ['CEO'], company_filters: { industries: ['Software Development'] } }, EXTRA),
+  );
+  const [thin, full] = calls.filter(c => /company-leads/.test(c.url));
+  assert.equal(thin.body.detail, 'thin');
+  assert.ok(!('detail' in full.body));
+  assert.equal(r.thin_unavailable, 'not_supported');
+  assert.ok(!calls.some(c => /realtime/.test(c.url)), 'never escalated because of detail');
+});
+
+test('search_leads: full rows free on a credit plan carry the week', async () => {
+  const week = { limit: 50000, used: 30, left: 49970, resets_at: '2026-12-07T00:00:00+00:00' };
+  const { tools } = harness([
+    TIER_ROUTE,
+    {
+      match: /search\/database\/leads\//,
+      body: { data: { leads: [LEAD_ROW] }, meta: { amount_charged: 0, weekly_search_rows: week } },
+    },
+  ]);
+  const r = out(await tools.search_leads({ job_titles: ['CEO'], detail: 'full' }, EXTRA));
+  assert.deepEqual(r.weekly_search_rows, week);
+  assert.equal(r.cost.amount_charged_usd, 0);
 });
 
 const QUOTA_SPENT = {
@@ -1490,11 +1690,8 @@ test('search_leads / search_companies: every thin outcome validates against the 
       assert.notEqual(res.isError, true, `${tool} ${label}: ${JSON.stringify(res.structuredContent)}`);
       assert.equal(res.structuredContent.returned, 1, `${tool} ${label}: rows must come back`);
       assert.equal(res.structuredContent.detail, detail, `${tool} ${label}: the case must reach its thin branch`);
-      const parsed = z.strictObject(TOOL_META[tool].outputSchema).safeParse(res.structuredContent);
-      assert.ok(
-        parsed.success,
-        `${tool} ${label} does not match its outputSchema: ${JSON.stringify(parsed.success ? {} : parsed.error.issues)}`,
-      );
+      const rejected = await clientRejects(tool, res.structuredContent);
+      assert.equal(rejected, null, `${tool} ${label} does not match its outputSchema`);
     }
   }
 });
@@ -1854,4 +2051,382 @@ test('filter texts: locations as Generect lists them, sub_industries as the API 
     /Default false: each selected industry also matches its sub-industries/,
   );
   assert.match(describe('search_companies', 'sub_industries'), /true: only the industries named/);
+});
+
+// ---------------------------------------------------------------------------
+// Credit plans (api_parser PRO-2230)
+// ---------------------------------------------------------------------------
+
+const PLAN_CREDITS = {
+  plan: 'agency-24k-commit',
+  plan_name: 'Agency 24k',
+  credits_per_month: 24000,
+  credits_spent: 24000,
+  credits_remaining: 0,
+  renews_at: '2026-12-09T00:24:38+00:00',
+  pays_for_api: true,
+  weekly_search_rows: { limit: 50000, used: 120, left: 49880, resets_at: '2026-12-07T00:00:00+00:00' },
+  extra_usage: false,
+};
+
+test('generate_email: a 402 with the plan spent says so, with the plan, and stops', async () => {
+  const { tools } = harness([
+    TIER_ROUTE,
+    {
+      match: /email\/find\//,
+      status: 402,
+      body: {
+        status: 'error',
+        status_code: 402,
+        detail: "Your plan's credits are used up. Turn on extra usage in Billing to keep working from your balance.",
+        error: 'extra_usage_off',
+        plan_credits: PLAN_CREDITS,
+      },
+    },
+  ]);
+  const r = await tools.generate_email({ lead_id: 'ACwAAA1' }, EXTRA);
+  const failed = JSON.stringify(out(r));
+  assert.match(failed, /extra usage is off/);
+  assert.match(failed, /Do not retry/);
+  assert.match(failed, /agency-24k-commit/);
+});
+
+test('search_leads: any 402 is a funding refusal, whatever its wording', async () => {
+  const { tools, calls } = harness([
+    TIER_ROUTE,
+    {
+      match: /search\/database\/leads\//,
+      status: 402,
+      body: { status: 'error', status_code: 402, detail: 'NotEnoughCreditsError' },
+    },
+  ]);
+  const r = await tools.search_leads({ job_titles: ['CEO'], detail: 'full' }, EXTRA);
+  assert.equal(r.isError, true);
+  assert.match(out(r).next_step, /out of credits/);
+  assert.ok(!calls.some(c => /realtime/.test(c.url)));
+});
+
+test('search_leads: the week of free full rows spent points at thin and the bigger plan', async () => {
+  const { tools } = harness([
+    TIER_ROUTE,
+    {
+      match: /search\/database\/leads\//,
+      status: 429,
+      body: {
+        status: 'error',
+        status_code: 429,
+        detail: "This week's 50,000 free database search rows on Agency 24k are used up.",
+        error: 'weekly_search_limit',
+        weekly_search_rows: { limit: 50000, used: 50000, left: 0, resets_at: '2026-12-07T00:00:00+00:00' },
+        upgrade: { plan: 'agency-34k-monthly', name: 'Agency 34k', weekly_search_rows: 100000 },
+      },
+    },
+  ]);
+  const r = await tools.search_leads({ job_titles: ['CEO'], detail: 'full' }, EXTRA);
+  assert.equal(r.isError, true);
+  const body = out(r);
+  assert.equal(body.reason, 'weekly_search_limit');
+  assert.match(body.next_step, /detail "thin"/);
+  assert.match(body.next_step, /Agency 34k/);
+  assert.equal(body.upgrade.plan, 'agency-34k-monthly');
+});
+
+test('get_balance: a credit plan is reported in its own credits beside the wallet', async () => {
+  const { tools } = harness([
+    TIER_ROUTE,
+    {
+      match: /accounts\/me\//,
+      body: {
+        data: { email: 'a@b.c', credits: { wallet_usd: 0.03, plan_usd: 0, perk_usd: 0, plan_credits: PLAN_CREDITS } },
+      },
+    },
+  ]);
+  const r = out(await tools.get_balance({ include_prices: false }, EXTRA));
+  assert.deepEqual(r.plan_credits, PLAN_CREDITS);
+  assert.equal(r.balance_usd, 0.03);
+});
+
+test('get_balance: off a plan plan_credits is null; an API before it leaves it out', async () => {
+  const { tools } = harness([
+    TIER_ROUTE,
+    { match: /accounts\/me\//, body: { data: { email: 'a@b.c', credits: { wallet_usd: 5, plan_credits: null } } } },
+  ]);
+  assert.equal(out(await tools.get_balance({ include_prices: false }, EXTRA)).plan_credits, null);
+  const old = harness([
+    TIER_ROUTE,
+    { match: /accounts\/me\//, body: { data: { email: 'a@b.c', credits: { wallet_usd: 5 } } } },
+  ]);
+  assert.ok(!('plan_credits' in out(await old.tools.get_balance({ include_prices: false }, EXTRA))));
+});
+
+test('credit-plan payloads (PRO-2230) validate against the output schemas clients check', async () => {
+  // A client validates structuredContent with additionalProperties: false and turns a key the
+  // schema does not list into a protocol error. On 03.12 in Claude Code against the sandbox (the
+  // api_parser flag on), get_balance failed for an account on a plan and off one, and every full
+  // search on Agency 34k failed with "data must NOT have additional properties", so the agent
+  // gave up with no leads.
+  const strict = async (name: string, res: any) => {
+    assert.notEqual(res?.isError, true, `${name}: ${JSON.stringify(res?.structuredContent)}`);
+    assert.equal(await clientRejects(name, res.structuredContent), null, name);
+  };
+  const WEEK = { limit: 100000, used: 15, left: 99985, resets_at: '2026-12-07T00:00:00+00:00' };
+
+  for (const planCredits of [PLAN_CREDITS, null]) {
+    const { tools } = harness([
+      TIER_ROUTE,
+      {
+        match: /accounts\/me\//,
+        body: { data: { email: 'a@b.c', credits: { wallet_usd: 5, plan_usd: 1, plan_credits: planCredits } } },
+      },
+    ]);
+    const res = await tools.get_balance({}, EXTRA);
+    assert.ok('plan_credits' in out(res));
+    await strict('get_balance', res);
+  }
+
+  const searches = harness([
+    TIER_ROUTE,
+    {
+      match: /search\/database\/companies\//,
+      body: {
+        data: { companies: [{ id: '1', name: 'X' }], results_count: 1 },
+        meta: { amount_charged: 0, weekly_search_rows: WEEK },
+      },
+    },
+    {
+      match: /search\/database\/(leads|company-leads)\//,
+      body: { data: { leads: [LEAD_ROW], results_count: 9 }, meta: { amount_charged: 0, weekly_search_rows: WEEK } },
+    },
+  ]);
+  const flat = await searches.tools.search_leads({ job_titles: ['CEO'], detail: 'full' }, EXTRA);
+  assert.deepEqual(out(flat).weekly_search_rows, WEEK);
+  await strict('search_leads', flat);
+  const twoLevel = await searches.tools.search_leads(
+    { company_filters: { company_names: ['Accenture', 'Devoteam'] }, job_titles: ['CEO'], detail: 'full' },
+    EXTRA,
+  );
+  assert.deepEqual(out(twoLevel).weekly_search_rows, WEEK);
+  await strict('search_leads', twoLevel);
+  const companies = await searches.tools.search_companies(
+    { industries: ['Staffing and Recruiting'], detail: 'full' },
+    EXTRA,
+  );
+  assert.deepEqual(out(companies).weekly_search_rows, WEEK);
+  await strict('search_companies', companies);
+
+  const refused = harness([
+    TIER_ROUTE,
+    {
+      match: /email\/find\//,
+      status: 402,
+      body: {
+        status: 'error',
+        status_code: 402,
+        detail: "Your plan's credits are used up.",
+        error: 'extra_usage_off',
+        plan_credits: PLAN_CREDITS,
+      },
+    },
+  ]);
+  for (const args of [{ lead_id: 'ACwAAA1' }, { candidates: [{ lead_id: 'ACwAAA1' }, { lead_id: 'ACwAAA2' }] }]) {
+    const res = await refused.tools.generate_email(args, EXTRA);
+    assert.ok(out(res).refused_for_funds >= 1);
+    await strict('generate_email', res);
+  }
+});
+
+test('generate_email: a "Probably valid" address and the 50-lead bulk cap pass the client schema check', async () => {
+  // PRO-2027 has been on in production since 01.12: a "Probably valid" address (email_status
+  // catchall_unverified) is delivered free, and the receipt counts it in
+  // cost.not_billed_probably_valid. The schema did not list that key. On 03.12 in Claude Code
+  // every lookup that returned such an address failed with "data/cost must NOT have additional
+  // properties": the agent lost the whole batch of 10, the API had charged for the confirmed
+  // addresses in it, and the agent paid for them again on its retries.
+  const row = (email: string, status: string) => ({ email, valid_email: email, exist: 'yes', email_status: status });
+  const { tools } = harness([
+    TIER_ROUTE,
+    { match: /email\/find\/bulk\//, body: { data: null, meta: { job_id: 'j', status: 'pending' } } },
+    {
+      match: /email\/find\/$/,
+      respond: (body: any) =>
+        body?.lead_id === 'ACwAAA2'
+          ? { body: { data: row('b@catchall.test', 'catchall_unverified'), meta: { amount_charged: 0 } } }
+          : { body: { data: row('a@verified.test', 'verified'), meta: { amount_charged: 0.0117 } } },
+    },
+  ]);
+
+  const rejected: string[] = [];
+  const check = async (label: string, res: any) => {
+    const why = await clientRejects('generate_email', out(res));
+    if (why) rejected.push(`${label}: ${why}`);
+  };
+
+  const one = await tools.generate_email({ lead_id: 'ACwAAA2' }, EXTRA);
+  assert.notEqual(one.isError, true, JSON.stringify(out(one)));
+  assert.equal(out(one).cost.not_billed_probably_valid, 1);
+  await check('one "Probably valid" lookup', one);
+
+  const batch = await tools.generate_email({ candidates: [{ lead_id: 'ACwAAA1' }, { lead_id: 'ACwAAA2' }] }, EXTRA);
+  assert.notEqual(batch.isError, true, JSON.stringify(out(batch)));
+  assert.equal(out(batch).requested, 2);
+  assert.equal(out(batch).cost.amount_charged_usd, 0.0117);
+  assert.equal(out(batch).cost.not_billed_probably_valid, 1);
+  await check('a batch with one "Probably valid" address', batch);
+
+  const bulk = await tools.generate_email(
+    { candidates: Array.from({ length: 51 }, (_, i) => ({ lead_id: `ACwAAA${i}` })) },
+    EXTRA,
+  );
+  assert.notEqual(bulk.isError, true, JSON.stringify(out(bulk)));
+  assert.equal(out(bulk).dropped, 1);
+  assert.match(out(bulk).note, /max 50/);
+  await check('more than 50 candidates', bulk);
+
+  assert.deepEqual(rejected, []);
+});
+
+test('answers that are not errors pass the client schema check: refusals, guards, batches', async () => {
+  // The client skips the check only on isError results. A refusal that charged nothing (unknown
+  // vocabulary, the spend ceiling, a detail/mode conflict) and a batch answer reach it as
+  // successes, so a key their schema does not list turns the refusal into a protocol error and
+  // the agent never reads why. Found on 03.12 by a pass over every result() in src/tools.ts.
+  const { tools } = harness([
+    TIER_ROUTE,
+    {
+      match: /\/profile\/resolve\/bulk\//,
+      body: {
+        data: [RESOLVED, { input: 'not a linkedin reference', error: 'Not a LinkedIn profile URL or id.' }],
+        meta: { total: 2, resolved: 1, amount_charged: 0.0005 },
+      },
+    },
+  ]);
+  const cases: Array<[string, string, any, (r: any) => void]> = [
+    [
+      'normalize_profile_url',
+      'a batch',
+      { profiles: ['https://www.linkedin.com/in/ACwAAA0pmqQBms', 'not a linkedin reference'] },
+      r => assert.equal(r.total, 2),
+    ],
+    [
+      'resolve_profile',
+      'a batch',
+      { profiles: ['https://www.linkedin.com/in/ACwAAA0pmqQBms', 'not a linkedin reference'] },
+      r => assert.equal(r.total, 2),
+    ],
+    [
+      'search_leads',
+      'detail "thin" in realtime mode',
+      { job_titles: ['CEO'], detail: 'thin', mode: 'realtime' },
+      r => assert.match(r.why, /only in database mode/),
+    ],
+    [
+      'search_companies',
+      'detail "thin" in realtime mode',
+      { industries: ['Software Development'], detail: 'thin', mode: 'realtime' },
+      r => assert.match(r.why, /only in database mode/),
+    ],
+    [
+      'start_bulk_job',
+      'a 50-phone job above the spend ceiling',
+      { job_type: 'phone_find', items: Array.from({ length: 50 }, (_, i) => ({ lead_id: `id-${i}` })) },
+      r => assert.equal(r.spend_guard.worst_case_usd, 20),
+    ],
+    [
+      'count_leads',
+      'an unknown industry',
+      { job_titles: ['CEO'], company_industries: ['Fintech'] },
+      r => assert.equal(r.blocked_by_vocabulary.length, 1),
+    ],
+    [
+      'count_companies',
+      'a bad headcount bucket',
+      { industries: ['Software Development'], headcounts: ['50-200'] },
+      r => assert.equal(r.blocked_by_vocabulary.length, 1),
+    ],
+    [
+      'search_leads',
+      'an unknown industry',
+      { job_titles: ['CEO'], company_industries: ['Fintech'] },
+      r => assert.equal(r.blocked_by_vocabulary.length, 1),
+    ],
+  ];
+  const rejected: string[] = [];
+  for (const [tool, label, args, reached] of cases) {
+    const res: any = await tools[tool](args, EXTRA);
+    assert.notEqual(res.isError, true, `${tool}, ${label}: ${JSON.stringify(out(res))}`);
+    reached(out(res));
+    const why = await clientRejects(tool, out(res));
+    if (why) rejected.push(`${tool}, ${label}: ${why}`);
+  }
+  assert.deepEqual(rejected, []);
+});
+
+// ---------------------------------------------------------------------------
+// Refusals by `code` (PRO-2526)
+// ---------------------------------------------------------------------------
+// The API's error handler puts newer refusal reasons in `code` and a readable
+// `message` beside `detail` (403 leads_off, account_suspended, API-key refusals).
+// Until 0.16.0 only `error` was read, so these reached the model as a bare 403.
+
+test('a 403 leads_off on any people tool becomes plain words and a next step, nothing charged', async () => {
+  const message =
+    'People data is not available on this account. You can search and enrich companies, and find or verify a work email from a first name, a last name and a company domain.';
+  const refusal = {
+    status: 403,
+    body: { status: 'error', status_code: 403, detail: message, code: 'leads_off', message },
+  };
+  const { tools } = harness([
+    TIER_ROUTE,
+    { match: /search\/database\/leads\/$/, ...refusal },
+    { match: /enrich\/database\/lead\//, ...refusal },
+    { match: /phone\/find/, ...refusal },
+    { match: /profile\/resolve/, ...refusal },
+    { match: /preview\/leads/, ...refusal },
+  ]);
+  for (const [tool, args] of [
+    ['search_leads', { job_titles: ['CEO'], detail: 'thin' }],
+    ['enrich_lead', { id: '1' }],
+    ['find_phone', { lead_id: '1' }],
+    ['normalize_profile_url', { url: 'https://www.linkedin.com/in/x/' }],
+    ['preview_leads', { job_titles: ['CEO'] }],
+  ] as const) {
+    const res: any = await tools[tool](args, EXTRA);
+    assert.equal(res.isError, true, tool);
+    const r = out(res);
+    assert.equal(r.status, 403, tool);
+    assert.equal(r.code, 'leads_off', tool);
+    assert.equal(r.reason, 'leads_off', tool);
+    assert.equal(r.message, message, tool);
+    assert.match(r.next_step, /search_companies/, tool);
+    assert.match(r.next_step, /generate_email from first_name, last_name and the company domain/, tool);
+    assert.equal(r.cost.amount_charged_usd, 0, tool);
+    // Google Connected Apps reads only the text: the same JSON must be there.
+    assert.equal(JSON.parse(res.content[0].text).code, 'leads_off', tool);
+  }
+});
+
+test('another refusal keeps its shape and now carries the API code and message', async () => {
+  const { tools } = harness([
+    TIER_ROUTE,
+    {
+      match: /search\/database\/companies\/$/,
+      status: 403,
+      body: {
+        status: 'error',
+        status_code: 403,
+        detail: 'This account is suspended.',
+        code: 'account_suspended',
+        message: 'This account is suspended.',
+      },
+    },
+  ]);
+  const res: any = await tools.search_companies({ industries: ['Software Development'], detail: 'thin' }, EXTRA);
+  assert.equal(res.isError, true);
+  const r = out(res);
+  assert.equal(r.error, 'Generect API responded with 403');
+  assert.equal(r.detail, 'This account is suspended.');
+  assert.equal(r.code, 'account_suspended');
+  assert.equal(r.reason, 'account_suspended');
+  assert.equal(r.message, 'This account is suspended.');
+  assert.equal(r.next_step, undefined, 'no leads_off advice for a different refusal');
 });

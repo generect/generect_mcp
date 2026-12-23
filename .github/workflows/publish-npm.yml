@@ -57,13 +57,36 @@ jobs:
     # `needs` would skip this on the release event (release job skipped); run anyway then.
     if: always() && (needs.release.result == 'success' || needs.release.result == 'skipped')
     runs-on: ubuntu-latest
+    # npm Trusted Publishing (OIDC): the trusted publisher on npmjs.com
+    # (generect-ultimate-mcp -> Settings -> Trusted publishing) names owner
+    # generect, repo generect_mcp, workflow publish-npm.yml, no environment, with
+    # «npm publish» allowed. Keep this file's name.
+    # Why: npm write tokens live at most 90 days since Oct 2025, and npm ends
+    # publishing with granular tokens in January 2027. generect-sdks' NPM_TOKEN
+    # (stored 08.07.2026) answered 401 on 11.12. NPM_TOKEN is still used while
+    # npm accepts it: npm tries OIDC first and falls back to the token, so
+    # merging this changes nothing until the trusted publisher exists.
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - uses: actions/checkout@v4
 
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          # OIDC publishing needs Node 22.14+ and npm 11.5.1+. Node 24 ships
+          # npm 11 (24.24.0: npm 11.21.3), so the guard below does not upgrade
+          # npm in place, which has broken on runner images before.
+          node-version: 24
           registry-url: https://registry.npmjs.org
+
+      - name: npm 11.5.1 or later (trusted publishing)
+        # A guard: only an older bundled npm is upgraded.
+        run: |
+          if ! node -e 'const [a,b,c]=process.argv[1].split(".").map(Number);process.exit(a>11||(a===11&&(b>5||(b===5&&c>=1)))?0:1)' "$(npm --version)"; then
+            npm install -g npm@^11.5.1
+          fi
+          npm --version
 
       - name: Skip a version that is already on npm
         id: already
@@ -75,15 +98,18 @@ jobs:
             echo "skip=true" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Check publish token is configured
+      - name: Which credential publishes
+        # A token npm rejects is left out, so npm publishes through OIDC only.
+        id: cred
         if: steps.already.outputs.skip != 'true'
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
-          if [ -z "$NODE_AUTH_TOKEN" ]; then
-            echo "::error::Secret NPM_TOKEN is not set. Create an automation token on an npm"
-            echo "account that owns the package and store it as NPM_TOKEN."
-            exit 1
+          if [ -n "$NODE_AUTH_TOKEN" ] && WHO=$(npm whoami 2>&1); then
+            echo "NPM_TOKEN works (as $WHO); npm still tries trusted publishing first."
+            echo "token=ok" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::NPM_TOKEN is missing or rejected by npm; publishing through npm trusted publishing (OIDC) only."
           fi
 
       - if: steps.already.outputs.skip != 'true'
@@ -98,8 +124,12 @@ jobs:
       - name: Publish
         if: steps.already.outputs.skip != 'true'
         env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: npm publish --access public
+          NODE_AUTH_TOKEN: ${{ steps.cred.outputs.token == 'ok' && secrets.NPM_TOKEN || '' }}
+        run: |
+          if ! npm publish --access public; then
+            echo "::error::npm refused the publish. With no working NPM_TOKEN, npm needs a trusted publisher: npmjs.com -> generect-ultimate-mcp -> Settings -> Trusted publishing -> GitHub Actions: generect / generect_mcp / publish-npm.yml, no environment, allowed action «npm publish» ticked."
+            exit 1
+          fi
 
       - name: Verify npm now serves this version as latest
         if: steps.already.outputs.skip != 'true'

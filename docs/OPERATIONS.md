@@ -33,6 +33,16 @@ so the hosted server still runs as a single instance.
 
 `src/tool-meta.ts` holds every tool's title and annotations in one table. Hosts auto-approve tools marked `readOnlyHint: true` (Claude runs them without asking), so a tool that can spend the balance is `readOnlyHint: false, destructiveHint: false`: it changes nothing but the balance, and the host asks first. Only `count_leads`, `count_companies`, `get_balance`, `get_bulk_job`, `health` and `list_webhooks` are read-only; counts stay read-only because a paid realtime count needs an explicit `mode: "realtime"`. Webhooks are one tool per operation (the Claude directory rejects a tool that mixes reads and writes). `create_webhook`, `update_webhook` and `delete_webhook` are the only destructive tools, so Claude confirms every call: bulk-job completion events carry the job's results (emails, phones, records) in their body, so creating a webhook or changing its URL decides where paid data is sent, and deleting one can cut off a pipeline. `test_webhook` sends a sample with no data and is a plain write. Descriptions say what a tool does and costs, never how the model should behave (directory review rejects imperative instructions). `test/tools-mapping.test.ts` pins the annotations, the one-tool-per-operation split and the descriptive voice.
 
+## Tool list per account
+
+Since 0.16.0 (PRO-2526) the tool and prompt lists depend on the account. An account the API marks `leads_off` (api_parser PRO-2499: no people data for accounts outside the paid-2026-11 freeze) does not see the eight people tools (`PEOPLE_TOOLS` in `src/access.ts`) or the three prompts built on them, `generate_email` loses `lead_id` and `linkedin_url`, and the bulk job types and webhook events narrow to emails and companies (`src/account-view.ts`).
+
+- **How the server knows.** `tools/list` and `prompts/list` ask `GET /api/auth/users/me/` with the caller's key (stdio: `GENERECT_API_KEY`; HTTP: the API key, or the one inside the OAuth token) and read `leads_off`. The call is free (measured 21.12.2026: no transaction, balance unchanged). One call per key per 5 minutes, a failure is remembered for 30 seconds, concurrent lists share one call, and the cache key is an HMAC under a per-process secret. Each lookup logs one `account_access` line (HTTP status, `leads_off`, ms), never the account.
+- **When it cannot know** (timeout after 3 s, an error, an answer without the field), the list stays whole. That is safe: the API refuses every people call with HTTP 403 `{"code":"leads_off"}` before it looks anything up or charges. `apiError` turns that refusal into the API's message and a next step (company search, `generate_email` by name and domain).
+- **Caching.** The list results carry `cacheScope: "private"` and `ttlMs` of 5 minutes on protocol 2026-07-28, so no shared cache serves one account's list to another. Hosts still keep a list for a conversation; a switch flipped in the admin reaches a new conversation within 5 minutes.
+- **Company tools** (`count_companies`, `search_companies`, `enrich_company`) ask the same cached lookup while their own API call runs, so a long session past the 5-minute cache gets the right answer too. For an account without people data, company results carry `people_data: false` (the MCP Apps company views then drop their "Find decision makers" button), and the `next_step_estimate` of `count_companies` leaves out the preview and phone prices. A failed lookup changes nothing.
+- **Tests.** `test/account-view.test.ts` runs the three cases (leads_off true, false, users/me failing) through the production Express app in both protocol eras and through a stdio-style server; `test/directory-portal.test.ts` runs the directory checks on both lists.
+
 ## MCP Apps view
 
 `ui/` holds the interactive view hosts render for tools listed in `UI_TOOLS` (`src/ui.ts`). Those tools carry `_meta.ui.resourceUri: "ui://generect/app.html"`; the resource is one self-contained HTML page that picks its view from the tool name (`ui/main.ts`) and renders the tool's own `structuredContent` with pure functions (`ui/views.ts`, unit-tested in `test/ui-views.test.ts`).
@@ -79,7 +89,7 @@ Example for `mcp-remote`:
 |----------|-------------|
 | `/.well-known/oauth-protected-resource` | Protected Resource Metadata (RFC 9728) |
 | `/.well-known/oauth-authorization-server` | Authorization Server Metadata (RFC 8414) |
-| `/.well-known/jwks.json` | JSON Web Key Set for token verification |
+| `/.well-known/jwks.json` | Public keys only: empty in production (access tokens are HS256 with a shared secret, verified only by this server); the RSA public key in the dev fallback |
 | `/oauth/authorize` | Authorization endpoint (login + consent) |
 | `/oauth/token` | Token endpoint |
 | `/oauth/register` | Dynamic Client Registration (RFC 7591) |
@@ -301,6 +311,32 @@ pm2 logs generect-mcp --err                          # errors only
 grep tool_call ~/.pm2/logs/generect-mcp-out.log      # only LLM tool inputs
 ```
 
+## Usage analytics (PostHog)
+
+The hosted server can send usage analytics to PostHog MCP Analytics (`@posthog/mcp`): which tools agents call, from which client, how often each fails and how long it takes, per account. It is **off unless `MCP_POSTHOG_TOKEN` is set**, and only the HTTP server (`dist/http.js`) loads it. The stdio server and the npm package never do: `@posthog/mcp` and `posthog-node` are optional peer dependencies, installed by `npm ci` in a checkout (the production deploy) and never for people who install the npm package.
+
+| Var | Effect |
+|-----|--------|
+| `MCP_POSTHOG_TOKEN` | A PostHog **project** token (`phc_…`). Anything else, such as a personal API key (`phx_…`), is refused and analytics stays off. |
+| `MCP_POSTHOG_HOST` | Ingestion host. Default `https://eu.i.posthog.com` (EU Cloud). |
+| `MCP_ANALYTICS_DEBUG` | `1` writes every message of `@posthog/mcp` to the log (`"status":"debug"`). Without it only the SDK's warnings and failures are logged; its per-call lines ("Captured PostHog event …", "Successfully set up listener …") are dropped. |
+
+Production: add `MCP_POSTHOG_TOKEN=<project token>` to `.env` in the checkout on the host. `dotenv` reads it when the process starts, so the next deploy or `pm2 reload generect-mcp` picks it up. The SDK needs **Node ≥ 22.22**. On an older Node the server runs exactly as before. Each start logs one line saying whether analytics is on, and if it is off, why:
+
+```bash
+grep '"event":"analytics"' ~/.pm2/logs/generect-mcp-error.log | tail -1
+# {"event":"analytics","status":"off","reason":"Node 20.20.0 is older than 22.22.0, which @posthog/mcp needs",...}
+```
+
+What is sent and what is not (`src/analytics.ts`, pinned by `test/analytics.test.ts`):
+
+- **The tool surface does not change.** The SDK's optional arguments `context`, `llm_model` and `conversation_id`, plus the `get_more_tools` and `send_feedback` tools, are all off. `tools/list` and every tool result are byte-for-byte the same with analytics on or off. The Claude and ChatGPT directories accept only parameters a tool needs, and Anthropic's policy forbids collecting conversation data "even for logging purposes".
+- **No tool results.** Results carry the names, emails and phones of the people a customer looks up.
+- **Arguments go out only through a per-tool allow-list (`PARAMS_KEPT`).** That means audience filters such as job titles, seniorities, industries, locations and headcounts, plus paging and spend caps. Never sent: names, emails, profile and Sales Navigator links, lead ids, company names, domains and links, webhook URLs and secrets, the rows of a bulk job, and the request's `_meta`. A tool that is not on the list sends no arguments. A new tool must be added there, or the test fails.
+- **Error text is kept only for search, count and account tools.** Any argument value that was not kept, and any email address, is cut out of it first. Other tools send the fact of an error without its text, and no `$exception` events are sent.
+- **Intent is built on our side** from the tool and its kept filters, for example `size an audience of people; job titles: CTO`. The agent is never asked for it.
+- **Who made a call:** the account's email, read once per API key from `/api/v1/accounts/me/` and cached for 6 h. This call is free and excluded from the C2 MCP metric. No person profiles are created (`process_person_profile: false`), so MCP use does not add to the project's sign-up counts. Calls from `@generect.com` and `@assoonas.ai` carry `is_internal: true`.
+
 ## Deployment
 
 ### Production (PM2)
@@ -383,6 +419,7 @@ docker run --rm \
 - **PKCE** is required for all authorization code flows (S256 method), and re-checked on the consent POST as well as the initial redirect — a code intercepted by a rogue app that claims the same URI scheme is useless without the verifier
 - **Dynamic Client Registration** allows any MCP client to self-register, but is now **rate-limited per IP** (`MCP_REGISTER_RATE_MAX`, default 60/hour) and the client store is **capped** (`MCP_MAX_CLIENTS`, default 5000, LRU eviction that never drops an in-use client)
 - **Redirect URIs: open by default, so any client can connect** (`MCP_REDIRECT_POLICY=open`). Accepted: any `https` URL, `http` only on loopback/private addresses, and an app's own private-use URI scheme (`cursor://…`, `vscode://…`, `com.example.app:/cb` — RFC 8252 §7.1). Refused regardless of policy: cleartext `http` to a public host, `#fragments`, embedded credentials, over-long URIs, and browser-executable schemes (`javascript:`, `data:`, `file:`, …) — that URI is navigated to from our own origin, so those would be XSS. Loopback callbacks match on everything but the port (RFC 8252 §7.3), since a native app's listener gets an ephemeral one. Set `MCP_REDIRECT_POLICY=strict` to fall back to the first-party allowlist (`*.generect.com`, `claude.ai`, `linear.app`, plus `MCP_ALLOWED_REDIRECT_DOMAINS` / `MCP_ALLOWED_REDIRECT_SCHEMES`)
+- **Withdrawn clients are refused by redirect host, under either policy.** `RETIRED_REDIRECT_HOSTS` in `src/auth/redirect.ts` lists them with the message the user sees. A client with any callback on that list cannot register (DCR or client-id metadata document), is shown that message at `/oauth/authorize` (GET and POST, also when it registered earlier and is still in the client store), gets no code from `/oauth/broker`, and gets `unauthorized_client` from `/oauth/token` for both `authorization_code` and `refresh_token`. Each refusal logs a `retired_client_refused` line. Today it holds Generect Prospector, the Chrome extension withdrawn on 16 December 2026 (PRO-2468): `jbhiodfokcgbbhmdddadfllcbhijgpfn` (Chrome Web Store) and `ccoeocpajcfpooneapmgjoedgeicjoni` (dev build) on `chromiumapp.org`, plus the placeholder ID of a probe registration. Other extensions on `chromiumapp.org` are unaffected
 - **SSRF-guarded metadata fetches** — the client-id-metadata-document flow (`MCP_ENABLE_CIMD`, default on) fetches only `https` URLs that resolve exclusively to public IPs, with no redirect following, a hard timeout, and a response-size cap (blocks loopback / RFC1918 / link-local / cloud-metadata targets)
 - **Token validation fails closed** — if Generect cannot confirm a token during login (upstream error), the server declines to mint an access token instead of assuming validity
 - **Audience + algorithm pinning** ensures tokens are only used with this MCP server and only via the expected signing algorithm
