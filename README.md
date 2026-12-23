@@ -18,7 +18,7 @@
 </p>
 
 <p align="center">
-  <a href="https://generect.com/generect-mcp#connect"><b>Add Generect to Claude, ChatGPT, Grok Build, VS Code or Codex in one click</b></a>
+  <a href="https://generect.com/generect-mcp#connect"><b>Connect Generect to Claude, ChatGPT, Grok Build, VS Code or Codex: pick your agent and follow its steps</b></a>
 </p>
 
 ## What it does
