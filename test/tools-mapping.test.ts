@@ -129,6 +129,63 @@ test('count_leads: quotes the next step at the ACCOUNT tier price, not the list 
   assert.match(r.next_step_estimate.priced_at, /account tier 3/);
 });
 
+// PRO-2340: the API's own reason for a short or empty list reaches the caller, in a field that every client's schema
+// already has.
+const REGION_NOTICE = {
+  code: 'location_is_a_region',
+  location: 'Exampletown metroplex, Texas, United States',
+  cities: ['Exampletown, Texas, United States', 'Sampleville, Texas, United States'],
+  message: 'Exampletown metroplex, Texas, United States is a region. Search Exampletown instead.',
+};
+const REGION_TEXT = `${REGION_NOTICE.message} Location names to use: Exampletown, Texas, United States; Sampleville, Texas, United States.`;
+const LEGAL_NOTICE = { code: 'california_hidden', count: null, message: 'People in California are not shown.' };
+const FREE = { amount_charged: 0 };
+const NOTICE_CASES: Array<[string, object, RegExp, any, 'advice' | 'note']> = [
+  ['count_leads', {}, /database\/leads\/count/, { results_count: 0 }, 'advice'],
+  ['count_leads', { mode: 'realtime' }, /realtime\/leads\/count/, { results_count: 0 }, 'advice'],
+  ['count_companies', {}, /database\/companies\/count/, { results_count: 0 }, 'advice'],
+  ['count_companies', { mode: 'realtime' }, /realtime\/companies\/count/, { results_count: 0 }, 'advice'],
+  ['search_leads', {}, /database\/leads\/$/, { leads: [], results_count: 0 }, 'note'],
+  ['search_companies', {}, /database\/companies\/$/, { companies: [], results_count: 0 }, 'note'],
+  ['preview_leads', {}, /preview\/leads\/$/, { leads: [] }, 'note'],
+  ['preview_leads', { count_only: true }, /preview\/leads\/count/, { count: 0 }, 'note'],
+];
+for (const [tool, args, match, data, field] of NOTICE_CASES) {
+  test(`${tool} ${JSON.stringify(args)}: the API's reason is in ${field}, and nothing else changes`, async () => {
+    const run = async (notices: object) => {
+      const { tools } = harness([TIER_ROUTE, { match, body: { data, meta: FREE, ...notices } }]);
+      const answer = out(await tools[tool]({ locations: [REGION_NOTICE.location], ...args }, EXTRA));
+      assert.equal(await clientRejects(tool, answer), null, `${tool} does not match its outputSchema`);
+      return answer;
+    };
+    const told = await run({ search_notices: [REGION_NOTICE], legal_notices: [LEGAL_NOTICE] });
+    const plain = await run({});
+    assert.ok(told[field].endsWith(`${LEGAL_NOTICE.message} ${REGION_TEXT}`), told[field]);
+    assert.deepEqual({ ...told, [field]: null }, { ...plain, [field]: null });
+    assert.deepEqual(await run({ search_notices: [], legal_notices: [null, { code: 'x' }] }), plain);
+  });
+}
+
+test('count_leads: a reason stands beside a count above zero too, and the general advice only at an unexplained zero', async () => {
+  const advice = async (count: number, notices: object) => {
+    const body = { data: { results_count: count }, meta: FREE, ...notices };
+    const { tools } = harness([TIER_ROUTE, { match: /database\/leads\/count/, body }]);
+    return out(await tools.count_leads({ job_titles: ['CEO'] }, EXTRA)).advice;
+  };
+  assert.equal(await advice(7, { legal_notices: [LEGAL_NOTICE] }), LEGAL_NOTICE.message);
+  assert.equal(await advice(7, {}), undefined);
+  assert.equal(await advice(0, { search_notices: [REGION_NOTICE] }), `Zero matches. ${REGION_TEXT}`);
+  assert.match(await advice(0, {}), /Loosen a filter/);
+});
+
+test('preview_leads: the trimmed-rows note and the reason share one line', async () => {
+  const leads = [{ id: 'a' }, { id: 'b' }];
+  const body = { data: { leads }, meta: FREE, legal_notices: [LEGAL_NOTICE] };
+  const { tools } = harness([TIER_ROUTE, { match: /preview\/leads\/$/, body }]);
+  const r = out(await tools.preview_leads({ job_titles: ['CEO'], limit_by: 1 }, EXTRA));
+  assert.equal(r.note, `Extra rows were trimmed locally. ${LEGAL_NOTICE.message}`);
+});
+
 test('count_leads: a realtime-only filter never triggers a paid count implicitly', async () => {
   const { tools, calls } = harness([
     TIER_ROUTE,

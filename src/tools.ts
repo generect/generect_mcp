@@ -760,6 +760,37 @@ function weeklyFacts(data: any): Record<string, unknown> {
   };
 }
 
+/**
+ * Why a list is short or empty, in the API's own words (PRO-2340): people a US state's law keeps out of the answer
+ * (`legal_notices`), or a location that is a region while its people are filed under its cities (`search_notices`).
+ * The cities come with the names the API takes, since it refuses a bare city name.
+ *
+ * Text for `advice` and `note`, which every published schema already has: a client checks answers against the schema
+ * it listed earlier, so a new key would be a protocol error there, on a paid call after the charge.
+ */
+function noticeText(data: any): string | undefined {
+  const texts = [data?.legal_notices, data?.search_notices]
+    .flatMap(list => (Array.isArray(list) ? list : []))
+    .filter(item => typeof item?.message === 'string' && item.message !== '')
+    .map(({ message, cities }) =>
+      Array.isArray(cities) && cities.length > 0 ? `${message} Location names to use: ${cities.join('; ')}.` : message,
+    );
+  return texts.length > 0 ? texts.join(' ') : undefined;
+}
+
+/** The line beside a count: the API's reason when it gave one, else `atZero` for a count of zero. */
+function countAdvice(data: any, count: number | null, atZero?: string): { advice?: string } {
+  const reason = noticeText(data);
+  if (reason) return { advice: count === 0 ? `Zero matches. ${reason}` : reason };
+  return count === 0 && atZero ? { advice: atZero } : {};
+}
+
+/** The line beside a list of rows: `own` and the API's reason, when there is either. */
+function listNote(data: any, own?: string): { note?: string } {
+  const note = [own, noticeText(data)].filter(Boolean).join(' ');
+  return note ? { note } : {};
+}
+
 // ---------------------------------------------------------------------------
 // Backwards compatibility with the pre-v1 tool surface
 // ---------------------------------------------------------------------------
@@ -1404,6 +1435,7 @@ export function registerTools(server: McpServer, fetcher: Fetcher, apiBase: stri
             vocabulary_warnings: warnings,
             cost: receipt('count_realtime', data),
             next_step_estimate: estimateBlock(book, 'realtime', data?.data?.results_count),
+            ...countAdvice(data, data?.data?.results_count ?? data?.data?.count ?? null),
           });
         }
 
@@ -1425,12 +1457,11 @@ export function registerTools(server: McpServer, fetcher: Fetcher, apiBase: stri
             vocabulary_warnings: warnings,
             cost: receipt('count_database', data),
             next_step_estimate: estimateBlock(book, 'database', count),
-            ...(count === 0
-              ? {
-                  advice:
-                    'Zero matches. Do NOT run a paid search. Loosen a filter (drop the narrowest one first) or try mode:"realtime", which has a bigger index and more filters.',
-                }
-              : {}),
+            ...countAdvice(
+              data,
+              count,
+              'Zero matches. Do NOT run a paid search. Loosen a filter (drop the narrowest one first) or try mode:"realtime", which has a bigger index and more filters.',
+            ),
           });
         } catch (err: any) {
           const blocked = unsupportedFilters(err?.detail);
@@ -1498,6 +1529,7 @@ export function registerTools(server: McpServer, fetcher: Fetcher, apiBase: stri
             next_step_estimate: estimateBlock(book, 'realtime', data?.data?.results_count, {
               people: !(await noPeople),
             }),
+            ...countAdvice(data, data?.data?.results_count ?? null),
           });
         }
         try {
@@ -1514,9 +1546,11 @@ export function registerTools(server: McpServer, fetcher: Fetcher, apiBase: stri
             mode: 'database',
             cost: receipt('count_database', data),
             next_step_estimate: estimateBlock(book, 'database', count, { people: !(await noPeople) }),
-            ...(count === 0
-              ? { advice: 'Zero matches. Loosen a filter or try mode:"realtime" before paying for anything.' }
-              : {}),
+            ...countAdvice(
+              data,
+              count,
+              'Zero matches. Loosen a filter or try mode:"realtime" before paying for anything.',
+            ),
           });
         } catch (err: any) {
           const blocked = unsupportedFilters(err?.detail);
@@ -1721,6 +1755,7 @@ export function registerTools(server: McpServer, fetcher: Fetcher, apiBase: stri
           cost: receipt(searchOp(mode, servedThin(mode, detail.thin, data, thin_unavailable)), data),
           ...thinFacts(mode, servedThin(mode, detail.thin, data, thin_unavailable), data, thin_unavailable),
           ...weeklyFacts(data),
+          ...listNote(data),
           leads: Array.isArray(leads) ? (compact ? leads.map(compactLead) : leads) : leads,
           next_page_args: nextPageArgs(args, Array.isArray(leads) ? leads : []),
         });
@@ -1801,6 +1836,7 @@ export function registerTools(server: McpServer, fetcher: Fetcher, apiBase: stri
           cost: receipt(searchOp(mode, servedThin(mode, detail.thin, data, thin_unavailable)), data),
           ...thinFacts(mode, servedThin(mode, detail.thin, data, thin_unavailable), data, thin_unavailable),
           ...weeklyFacts(data),
+          ...listNote(data),
           companies: Array.isArray(companies) ? (compact ? companies.map(compactCompany) : companies) : companies,
           next_page_args: nextPageArgs(args, Array.isArray(companies) ? companies : []),
           ...peopleDataFlag(await noPeople),
@@ -1978,6 +2014,7 @@ export function registerTools(server: McpServer, fetcher: Fetcher, apiBase: stri
             mode: 'preview',
             vocabulary_warnings: warnings,
             cost: receipt('count_database', counted),
+            ...listNote(counted),
           });
         }
 
@@ -2001,8 +2038,11 @@ export function registerTools(server: McpServer, fetcher: Fetcher, apiBase: stri
           requested_rows: rows,
           deprecated_params_ignored: legacyUsed(args),
           ...(Array.isArray(leads) && leads.length > rows
-            ? { api_returned_more_than_requested: leads.length, note: 'Extra rows were trimmed locally.' }
-            : {}),
+            ? {
+                api_returned_more_than_requested: leads.length,
+                ...listNote(data, 'Extra rows were trimmed locally.'),
+              }
+            : listNote(data)),
           vocabulary_warnings: warnings,
           cost: receipt('preview', data),
           leads: Array.isArray(trimmed) ? (compact ? trimmed.map(compactLead) : trimmed) : trimmed,
