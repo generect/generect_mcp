@@ -4,16 +4,22 @@ import type { AddressInfo } from 'node:net';
 import type { Server } from 'node:http';
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
 import { createApp } from '../src/app.ts';
-import { createDescriptionSearchAccess, DESCRIPTION_SEARCH_PATH, resetAccountAccessCache } from '../src/access.ts';
+import {
+  createDescriptionSearchAccess,
+  DESCRIPTION_SEARCH_ACCESS_PATH,
+  DESCRIPTION_SEARCH_PATH,
+  resetAccountAccessCache,
+} from '../src/access.ts';
 import { LISTED_TOOLS } from './helpers.ts';
 
 // PVP-20: ai_company_search, on the production Express app. The API opens
 // this search account by account, and only those accounts may see the tool. The key
 // names the account: open-… has it, covered-… has it and no people data, broken-…
-// gets a 500, the rest get the API's 404.
+// gets a 500, the rest do not have it.
 
 const TOOL = 'ai_company_search';
 const SEARCH = `https://api.generect.com${DESCRIPTION_SEARCH_PATH}`;
+const ACCESS = `https://api.generect.com${DESCRIPTION_SEARCH_ACCESS_PATH}`;
 
 const company = (id: string, name: string) => ({
   id,
@@ -70,6 +76,8 @@ const CHECKED = {
 type Answer = { status: number; body: unknown };
 let search: Answer;
 let checks: Answer;
+/** Does the API have the access path (PVP-87)? Before it, a GET of the search told. */
+let hasAccessPath: boolean;
 const seen: Array<{ method: string; url: string; key: string; body: any }> = [];
 
 const api = (async (url: string, init: any = {}) => {
@@ -82,7 +90,9 @@ const api = (async (url: string, init: any = {}) => {
     return json(200, { id: 1, email: 'a@b.test', leads_off: key.startsWith('covered') });
   if (String(url).includes(DESCRIPTION_SEARCH_PATH)) {
     if (key.startsWith('broken')) return json(500, { detail: 'boom' });
-    if (!/^(open|covered)/.test(key)) return json(404, { detail: 'Not found.' });
+    const open = /^(open|covered)/.test(key);
+    if (hasAccessPath && String(url) === ACCESS) return json(200, { data: { available: open } });
+    if (!open || String(url) === ACCESS) return json(404, { detail: 'Not found.' });
     if (method === 'GET') return json(405, { detail: 'Method "GET" not allowed.' });
     const { status, body } = String(url).endsWith('/check/') ? checks : search;
     return json(status, body);
@@ -101,6 +111,7 @@ after(() => new Promise<void>(r => server.close(() => r())));
 beforeEach(() => {
   resetAccountAccessCache();
   seen.length = 0;
+  hasAccessPath = true;
   search = { status: 200, body: FOUND };
   checks = { status: 200, body: CHECKED };
 });
@@ -133,10 +144,26 @@ for (const mode of ['legacy', { pin: '2026-07-28' }]) {
   test(`${era}: only an account that has the search sees the tool`, async () => {
     assert.ok((await names('open-1', mode)).includes(TOOL));
     for (const key of ['other-1', 'broken-1']) assert.deepEqual(await names(key, mode), [...LISTED_TOOLS], key);
-    // asked with a GET, which searches and costs nothing
+    // the question searches and costs nothing, and "no" is an answer, not an error of the API
     assert.equal(posts().length, 0);
+    assert.ok(!seen.some(s => s.url === SEARCH));
   });
 }
+
+test('an API without the access path is asked the old way', async () => {
+  hasAccessPath = false;
+  assert.ok((await names('open-1')).includes(TOOL));
+  assert.deepEqual(await names('other-1'), [...LISTED_TOOLS]);
+  assert.deepEqual(
+    seen.filter(s => s.url === ACCESS || s.url === SEARCH).map(s => [s.key, s.method, s.url]),
+    [
+      ['open-1', 'GET', ACCESS],
+      ['open-1', 'GET', SEARCH],
+      ['other-1', 'GET', ACCESS],
+      ['other-1', 'GET', SEARCH],
+    ],
+  );
+});
 
 test('an account without people data can have it too', async () => {
   const listed = await names('covered-1');
@@ -148,29 +175,42 @@ test('the API is asked once per account, and one account never gets the answer o
   for (const key of ['open-1', 'other-1', 'open-1', 'other-1']) {
     assert.equal((await names(key)).includes(TOOL), key === 'open-1', key);
   }
-  const asked = seen.filter(s => s.url === SEARCH && s.method === 'GET').map(s => s.key);
+  const asked = seen.filter(s => s.url === ACCESS).map(s => s.key);
   assert.deepEqual(asked.sort(), ['open-1', 'other-1']);
 });
 
 test('an API that does not answer keeps the tool hidden, and is asked again soon', async () => {
-  let status = 0;
   let clock = 0;
-  const flaky = (async () => {
-    if (!status) throw new TypeError('fetch failed');
-    return new Response('{}', { status });
+  // What the access path answers, and a GET of the search behind it.
+  let access: Response | null = null;
+  let old: number | null = null;
+  const flaky = (async (url: string) => {
+    if (String(url).endsWith(DESCRIPTION_SEARCH_ACCESS_PATH)) {
+      if (access) return access;
+    } else if (old) return new Response('{}', { status: old });
+    throw new TypeError('fetch failed');
   }) as unknown as typeof fetch;
   const { isOpen } = createDescriptionSearchAccess(flaky, 'https://api.test', { now: () => clock });
   assert.equal(await isOpen('Token k'), null);
-  for (const [answer, open] of [
-    [401, null],
-    [429, null],
-    [200, null],
-    [404, false],
-    [405, true],
+  for (const [status, body, behind, open] of [
+    [401, '{}', 405, null],
+    [429, '{}', 405, null],
+    [500, '{"data": {"available": true}}', 405, null],
+    [200, '{"data": {"available": true}}', null, true],
+    [200, '{"data": {"available": false}}', 405, false],
+    [200, '{"data": {"available": "yes"}}', null, null],
+    [200, '{}', null, null],
+    [200, 'null', null, null],
+    [200, '<html>', null, null],
+    [404, '{}', 405, true],
+    [404, '{}', 404, false],
+    [404, '{}', 429, null],
+    [404, '{}', null, null],
   ] as const) {
     clock += 10 * 60 * 1000;
-    status = answer;
-    assert.equal(await isOpen('Token k'), open, String(answer));
+    access = new Response(body, { status });
+    old = behind;
+    assert.equal(await isOpen('Token k'), open, `${status} ${body}, then ${behind}`);
   }
 });
 
