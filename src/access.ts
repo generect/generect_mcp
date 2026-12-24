@@ -104,7 +104,8 @@ export function leadsOffFromMe(body: unknown): boolean | null {
 function createQuestion(
   field: string,
   path: string,
-  read: (res: Response) => Promise<boolean | null>,
+  /** `get` is for a second question within the same `timeoutMs`. */
+  read: (res: Response, get: (path: string) => Promise<Response>) => Promise<boolean | null>,
   fetcher: Fetcher,
   apiBase: string,
   options: AccessOptions,
@@ -119,8 +120,8 @@ function createQuestion(
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     const started = Date.now();
-    try {
-      const res = await fetcher(`${apiBase}${path}`, {
+    const get = (asked: string) =>
+      fetcher(`${apiBase}${asked}`, {
         method: 'GET',
         headers: {
           Authorization: authorization,
@@ -129,7 +130,9 @@ function createQuestion(
         },
         signal: controller.signal,
       });
-      const answer = await read(res);
+    try {
+      const res = await get(path);
+      const answer = await read(res, get);
       logAccess({ status: res.status, [field]: answer, ms: Date.now() - started });
       return answer;
     } catch (err) {
@@ -185,11 +188,13 @@ export type AccountAccess = ReturnType<typeof createAccountAccess>;
 // ---------------------------------------------------------------------------
 // Tools for chosen accounts (PVP-20)
 // ---------------------------------------------------------------------------
-// The API opens the company search by description account by account and answers 404
-// to everybody else. The tool is listed only to an account that has it, and unlike
-// the people tools an unknown answer hides it.
+// The API opens the company search by description account by account. The tool is
+// listed only to an account that has it, and unlike the people tools an unknown
+// answer hides it.
 
 export const DESCRIPTION_SEARCH_PATH = '/api/v1/search/ai/companies/';
+/** 200 `{"data": {"available": true | false}}` (PVP-87). */
+export const DESCRIPTION_SEARCH_ACCESS_PATH = `${DESCRIPTION_SEARCH_PATH}access/`;
 
 /**
  * Listed only to an account the API opened them for.
@@ -202,14 +207,25 @@ export const DESCRIPTION_SEARCH_PATH = '/api/v1/search/ai/companies/';
 export const CHOSEN_ACCOUNT_TOOLS: ReadonlySet<string> = new Set(['ai_company_search']);
 
 /**
- * "Is the company search by description open for this credential?" The search itself is
- * a POST, so a GET searches and costs nothing: 405 to an account that has it, 404 to the rest.
+ * "Is the company search by description open for this credential?"
+ *
+ * Until 0.16.4 the question was a GET of the search itself, a POST: 405 to an account that has it,
+ * 404 to the rest. It worked, and left an error in the request log of every client that connected
+ * (PVP-87). An API that does not have the access path yet answers it 404 to everybody, and only
+ * such an API is still asked the old way.
  */
 export function createDescriptionSearchAccess(fetcher: Fetcher, apiBase: string, options: AccessOptions = {}) {
   const { ask } = createQuestion(
     'description_search',
-    DESCRIPTION_SEARCH_PATH,
-    async res => (res.status === 405 ? true : res.status === 404 ? false : null),
+    DESCRIPTION_SEARCH_ACCESS_PATH,
+    async (res, get) => {
+      if (res.status === 404) {
+        const { status } = await get(DESCRIPTION_SEARCH_PATH);
+        return status === 405 ? true : status === 404 ? false : null;
+      }
+      const available = res.ok ? ((await res.json()) as any)?.data?.available : null;
+      return typeof available === 'boolean' ? available : null;
+    },
     fetcher,
     apiBase,
     options,

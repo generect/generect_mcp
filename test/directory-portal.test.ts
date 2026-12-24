@@ -6,7 +6,7 @@ import { createMcpHandler } from '@modelcontextprotocol/server';
 import { createMcpServer } from '../src/mcp-server.ts';
 import { resetPriceBookCache } from '../src/pricing.ts';
 import { TOOL_META, TOOL_ORDER } from '../src/tool-meta.ts';
-import { DESCRIPTION_SEARCH_PATH, PEOPLE_TOOLS, resetAccountAccessCache } from '../src/access.ts';
+import { DESCRIPTION_SEARCH_ACCESS_PATH, PEOPLE_TOOLS, resetAccountAccessCache } from '../src/access.ts';
 import { LISTED_TOOLS } from './helpers.ts';
 
 // What the Claude directory portal (claude.ai/directory/manage, step "Tools")
@@ -24,9 +24,9 @@ type View = 'all' | 'leads_off' | 'chosen';
 function handler(view: View) {
   resetPriceBookCache();
   resetAccountAccessCache();
-  const api = (async (url: string, init?: RequestInit) => {
-    if (String(url).endsWith(DESCRIPTION_SEARCH_PATH) && init?.method === 'GET')
-      return new Response('{}', { status: view === 'chosen' ? 405 : 404 });
+  const api = (async (url: string) => {
+    if (String(url).endsWith(DESCRIPTION_SEARCH_ACCESS_PATH))
+      return new Response(JSON.stringify({ data: { available: view === 'chosen' } }));
     return new Response(
       JSON.stringify(
         /\/api\/auth\/users\/me\/$/.test(String(url))
