@@ -382,3 +382,34 @@ test('companies: no "Find decision makers" for an account without people data (P
   assert.doesNotMatch(covered, /people-at-company|decision makers/i);
   assert.match(covered, /data-action="open-link"/, 'the website button stays');
 });
+
+// PRO-2340: the tools say why a list is short or empty in `advice` (a count) and `note` (rows), and the card shows it.
+test('a reason beside a count or a list is on the card, escaped', () => {
+  const reason = `Exampletown metroplex is a region. ${EVIL}`;
+  const lead = { id: '1', full_name: 'Ada Example' };
+  const company = { name: 'Example Works' };
+  const card = { fullscreen: false, canFullscreen: true };
+  const pages = [
+    audienceView('count_leads', {}, { results_count: 0, mode: 'database', advice: reason }),
+    audienceView('count_companies', {}, { results_count: 5, mode: 'database', advice: reason }),
+    leadsView({}, { leads: [], results_count: 0, note: reason }, ui()),
+    leadsView({}, { leads: [lead], results_count: 1, note: reason }, ui()),
+    leadsView({}, { leads: [lead], results_count: 1, note: reason }, ui({ fullscreen: true })),
+    companiesView({}, { companies: [], note: reason }, card),
+    companiesView({}, { companies: [company], note: reason }, card),
+    companiesView({}, { companies: [company], note: reason }, { ...card, fullscreen: true }),
+  ];
+  for (const html of pages) {
+    assert.ok(html.includes(`<div class="note">${esc(reason)}</div>`), html);
+    assert.ok(!html.includes('<img'));
+  }
+});
+
+test('without a reason the cards read as before', () => {
+  const card = { fullscreen: false, canFullscreen: true };
+  assert.ok(!audienceView('count_leads', {}, { results_count: 5, mode: 'database' }).includes('class="note"'));
+  assert.ok(leadsView({}, { leads: [] }, ui()).includes('No leads came back for these filters.'));
+  assert.ok(!leadsView({}, { leads: [{ id: '1', full_name: 'Ada Example' }] }, ui()).includes('class="note"'));
+  assert.ok(companiesView({}, { companies: [] }, card).includes('No companies came back for these filters.'));
+  assert.ok(!companiesView({}, { companies: [{ name: 'Example Works' }] }, card).includes('class="note"'));
+});

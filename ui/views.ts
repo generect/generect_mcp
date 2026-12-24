@@ -156,6 +156,11 @@ function testNote(data: any): string {
     : '';
 }
 
+/** A line the tool wrote for the reader, e.g. why a list is short or empty (countAdvice, listNote in src/tools.ts). */
+function textNote(text: unknown): string {
+  return typeof text === 'string' && text !== '' ? `<div class="note">${esc(text)}</div>` : '';
+}
+
 // ---------------------------------------------------------------------------
 // Audience (count_leads / count_companies)
 // ---------------------------------------------------------------------------
@@ -179,12 +184,10 @@ export function audienceView(toolName: string | undefined, args: any, data: any,
 
   const zero = count === 0;
   const body = zero
-    ? `<div class="hero">0</div><div class="hero-label">${esc(noun)} match these filters</div>${
-        data.advice ? `<div class="note">${esc(data.advice)}</div>` : ''
-      }`
+    ? `<div class="hero">0</div><div class="hero-label">${esc(noun)} match these filters</div>${textNote(data.advice)}`
     : `<div class="hero">${esc(num(count, fmt))}</div><div class="hero-label">${esc(noun)} match in the ${esc(
         modeLabel(data.mode) || 'index',
-      )}</div>`;
+      )}</div>${textNote(data.advice)}`;
 
   const action = zero
     ? ''
@@ -270,7 +273,7 @@ export function leadsView(args: any, data: any, ui: LeadsUi, fmt: Fmt = {}): str
       ? `<button class="icon" data-action="fullscreen" aria-label="Open as a table">${EXPAND}</button>`
       : '';
   if (leads.length === 0) {
-    return `${header('Leads', sub, costBadge(data, fmt))}<div class="note">No leads came back for these filters.</div>${chipsHtml(args)}`;
+    return `${header('Leads', sub, costBadge(data, fmt))}${textNote(data.note ?? 'No leads came back for these filters.')}${chipsHtml(args)}`;
   }
   if (ui.fullscreen || ui.expanded) return leadsTable(leads, data, sub, ui, fmt);
 
@@ -294,7 +297,7 @@ export function leadsView(args: any, data: any, ui: LeadsUi, fmt: Fmt = {}): str
       ? `<button class="primary" data-action="fullscreen">Open all ${num(leads.length, fmt)} as a table</button>`
       : ''
   }<button data-action="ask-emails">Find work emails</button></div>`;
-  return `${header('Leads', sub, `${costBadge(data, fmt)}${expand}`)}<div class="rows">${rows}</div>${more}${testNote(data)}${actions}`;
+  return `${header('Leads', sub, `${costBadge(data, fmt)}${expand}`)}<div class="rows">${rows}</div>${more}${textNote(data.note)}${testNote(data)}${actions}`;
 }
 
 function emailCell(state: EmailState[string] | undefined): string {
@@ -348,7 +351,7 @@ function leadsTable(leads: LeadRow[], data: any, sub: string, ui: LeadsUi, fmt: 
     ui.filter,
   )}" aria-label="Filter leads"></div><div class="table-wrap"><table><thead><tr><th class="check"><input type="checkbox" data-action="toggle-all" ${
     allSelected ? 'checked' : ''
-  } aria-label="Select all shown"></th><th>Name</th><th>Title</th><th>Company</th><th class="col-opt">Industry</th><th class="col-opt">Location</th><th>Work email</th></tr></thead><tbody>${body}</tbody></table></div>${testNote(
+  } aria-label="Select all shown"></th><th>Name</th><th>Title</th><th>Company</th><th class="col-opt">Industry</th><th class="col-opt">Location</th><th>Work email</th></tr></thead><tbody>${body}</tbody></table></div>${textNote(data.note)}${testNote(
     data,
   )}<div class="bar"><div class="status" role="status">${esc(status)}</div>${barButtons}</div>`;
 }
@@ -401,7 +404,7 @@ export function companiesView(
     modeLabel(data.mode) || 'Generect'
   }`;
   if (companies.length === 0) {
-    return `${header('Companies', sub, costBadge(data, fmt))}<div class="note">No companies came back for these filters.</div>${chipsHtml(args)}`;
+    return `${header('Companies', sub, costBadge(data, fmt))}${textNote(data.note ?? 'No companies came back for these filters.')}${chipsHtml(args)}`;
   }
   const size = (c: any) =>
     c.headcount_range ?? (c.headcount_exact != null ? `${num(c.headcount_exact, fmt)} people` : '');
@@ -414,7 +417,7 @@ export function companiesView(
           )}</td><td>${esc(c.domain ?? '')}</td></tr>`,
       )
       .join('');
-    return `${header('Companies', sub, costBadge(data, fmt))}<div class="table-wrap"><table><thead><tr><th>Name</th><th>Industry</th><th>Size</th><th>HQ</th><th>Domain</th></tr></thead><tbody>${body}</tbody></table></div>${testNote(
+    return `${header('Companies', sub, costBadge(data, fmt))}<div class="table-wrap"><table><thead><tr><th>Name</th><th>Industry</th><th>Size</th><th>HQ</th><th>Domain</th></tr></thead><tbody>${body}</tbody></table></div>${textNote(data.note)}${testNote(
       data,
     )}<div class="bar"><div class="status">${esc(num(companies.length, fmt))} companies</div>${peopleButton}</div>`;
   }
@@ -436,7 +439,7 @@ export function companiesView(
   const expand = ui.canFullscreen
     ? `<button class="icon" data-action="fullscreen" aria-label="Open as a table">${EXPAND}</button>`
     : '';
-  return `${header('Companies', sub, `${costBadge(data, fmt)}${expand}`)}<div class="rows">${rows}</div>${more}${testNote(
+  return `${header('Companies', sub, `${costBadge(data, fmt)}${expand}`)}<div class="rows">${rows}</div>${more}${textNote(data.note)}${testNote(
     data,
   )}<div class="actions">${peopleButton}${
     ui.canFullscreen ? `<button data-action="fullscreen">Open as a table</button>` : ''
