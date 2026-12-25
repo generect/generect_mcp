@@ -1016,14 +1016,32 @@ function likelihood(company: { verdict?: string; probability?: number | null }):
   return group + (company.probability ?? 0) / 2;
 }
 
-/** What the search and its check charged together, as the API reports it. */
+/** What the search and its check charged together, as the API reports it. An account of the new plans pays in
+ *  credits (10 for a match, nothing for the rest), and the API says how many on each row it checked. They go into
+ *  `billed`: hosts cache the output schema, and a new field of `cost` would fail their check until they refresh. */
 function chargedBy(...answers: any[]) {
   const amounts = answers.map(answer => answer?.meta?.amount_charged).filter(amount => typeof amount === 'number');
+  const credits = answers
+    .flatMap(answer => (Array.isArray(answer?.data) ? answer.data : []))
+    .map((row: any) => row?.credits)
+    .filter(amount => typeof amount === 'number');
   return {
     operation: 'ai_company_search',
     amount_charged_usd: amounts.length ? round(amounts.reduce((sum, amount) => sum + amount, 0)) : null,
-    billed: 'as the API reports for the search and the website check',
+    billed: credits.length
+      ? `${credits.reduce((sum, amount) => sum + amount, 0)} credits of the plan, as the API reports for the website check`
+      : 'as the API reports for the search and the website check',
   };
+}
+
+/** Why some companies came back without a verdict: the API stopped reading, and says so on the row. */
+function stoppedReading(rows: any[]): string | undefined {
+  const stopped = rows.filter(row => row?.stopped);
+  if (!stopped.length) return undefined;
+  const why = stopped.some(row => row.stopped === 'credits')
+    ? 'the account has no credits left this month'
+    : "the plan's limit of matches in one search is reached";
+  return `${stopped.length} of ${rows.length} companies were not checked: ${why}.`;
 }
 
 // Identity-only record from POST /profile/resolve/. Drops the two signed CDN
@@ -1914,6 +1932,7 @@ export function registerTools(server: McpServer, fetcher: Fetcher, apiBase: stri
                   : 'The companies could not be checked on their websites.';
             }
           }
+          notChecked ??= stoppedReading(checked?.data ?? []);
           const checks = new Map<string, any>((checked?.data ?? []).map((row: any) => [String(row.company_id), row]));
           return result({
             request_id: data.request_id,

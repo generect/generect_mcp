@@ -25,7 +25,7 @@
 
 Generect is a B2B company data and work email platform (web app, API and MCP server) with pay-as-you-go pricing: you pay per result (such as a valid email found or a company record found), and no subscription or annual contract is required.
 
-This server gives Claude, ChatGPT, Grok Build (formerly Cursor) or your own agent access to Generect: search and count companies by industry, size, location and type, enrich a company from its domain or name, find a person's work email from their first name, last name and company domain, and verify email addresses.
+This server gives Claude, ChatGPT, Grok Build (formerly Cursor) or your own agent access to Generect: find companies from a description in plain words, each one checked on its own website, search and count companies by industry, size, location and type, enrich a company from its domain or name, find a person's work email from their first name, last name and company domain, and verify email addresses.
 
 - **Free to explore.** Counting companies is free, and so is a company search with thin rows (name, industry, size, HQ), up to a daily row quota per account.
 - **Pay for what you keep.** Emails are billed only when a valid one is found, company records per record found, verification per address checked.
@@ -146,6 +146,7 @@ The views follow the host's theme (light and dark), fonts and layout, and work o
 
 | Tool | Billed |
 |------|--------|
+| `ai_company_search` | per company that matches, in the [credits of your plan](https://generect.com/pricing); a company that does not match, or whose website does not say, is free |
 | `search_companies` with `detail: "full"`, in realtime mode and once the free quota is used up | per returned row |
 | `enrich_company` | per record found: domain, website, industry, headcount, HQ |
 | `generate_email` | per valid email found; takes a first name, a last name and the company domain |
@@ -220,6 +221,15 @@ npx skills add generect/generect_mcp --skill generect-lead-workflows
 ```
 
 See [skills/README.md](skills/README.md).
+
+## Where contact data comes from, and how to be removed
+
+- **What the tools above return about a person.** A work email, and whether it is deliverable. You name the person: a first name, a last name and a company domain, or an address to check.
+- **Sources.** The name and the domain come from your request. The email is the result of our search and verification for that input, which may use publicly available professional sources (such as company websites), licensed third-party data providers and technical checks of the company's email domain.
+- **Legal basis.** Legitimate interest, Art. 6(1)(f) GDPR, limited to business data in a professional context.
+- **How to be removed.** Write to [privacy@generect.com](mailto:privacy@generect.com) with the subject "Remove my data". We delete the data within 30 days and add the contact to a suppression list, so it is not collected again.
+
+The full notice is in the [privacy policy](https://generect.com/privacy), in "Data we process about business contacts".
 
 ## More
 

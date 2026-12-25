@@ -27,6 +27,8 @@ COPY package.json ./package.json
 COPY --from=build /app/dist ./dist
 # Static /.well-known files (Google Connected Apps domain token).
 COPY well-known ./well-known
+# The icon served at /favicon.ico and /icon.png (src/favicon.ts).
+COPY assets/icon.png assets/favicon.ico ./assets/
 
 ENV NODE_ENV=production \
     GENERECT_API_BASE=https://api.generect.com \

@@ -9,6 +9,7 @@ import { toAuthHeader } from './auth/credential.js';
 import { VERSION } from './version.js';
 import type { Analytics } from './analytics.js';
 import { GOOGLE_VERIFICATION_PATH, handleGoogleVerification } from './google-verification.js';
+import { FAVICON_PATHS, handleFavicon } from './favicon.js';
 import {
   handleProtectedResourceMetadata,
   handleAuthorizationServerMetadata,
@@ -154,6 +155,8 @@ export function createApp(fetcher: typeof fetch = fetch, options: AppOptions = {
   app.get('/.well-known/jwks.json', metadata(handleJwks));
   // Google Connected Apps domain verification (see src/google-verification.ts).
   app.get(GOOGLE_VERIFICATION_PATH, handleGoogleVerification);
+  // The Generect icon for directories and browsers (see src/favicon.ts).
+  app.get([...FAVICON_PATHS], handleFavicon);
 
   app.use('/oauth', oauthRouter);
 
