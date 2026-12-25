@@ -206,7 +206,7 @@ export const TOOL_META: Record<string, ToolMeta> = {
   },
   // Webhook endpoints: free, one tool per operation. Listing reads; sending a test
   // event (a sample with no data) writes but removes nothing. Bulk-job completion
-  // events carry the job's results (emails, phones) in their body, so creating a
+  // events carry the job's results (emails, records) in their body, so creating a
   // webhook or changing its URL decides where paid data goes, and deleting one can
   // cut off a pipeline that depends on it: those three are destructive.
   list_webhooks: { title: 'List webhooks (free)', annotations: FREE_READ_ONLY, outputSchema: WEBHOOK_OUTPUT },
@@ -295,11 +295,6 @@ export const TOOL_META: Record<string, ToolMeta> = {
     annotations: PAID,
     outputSchema: { ...COMMON, submitted: z.number().optional(), results: z.any().optional() },
   },
-  find_phone: {
-    title: 'Find a phone number (most expensive)',
-    annotations: PAID,
-    outputSchema: { ...COMMON, result: z.any().optional() },
-  },
   start_bulk_job: {
     title: 'Submit a bulk job',
     annotations: PAID,
@@ -337,7 +332,6 @@ export const TOOL_ORDER: readonly string[] = [
   'resolve_profile',
   'generate_email',
   'validate_email',
-  'find_phone',
   'start_bulk_job',
   'get_bulk_job',
   'list_webhooks',

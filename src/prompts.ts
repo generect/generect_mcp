@@ -68,7 +68,7 @@ export function registerPrompts(server: McpServer): void {
           `- Then search_leads with limit_by exactly ${count}. Never more.`,
           with_emails?.toLowerCase() === 'yes'
             ? '- Then generate_email on the ids that survived, and do not validate an address the finder already returned as valid.'
-            : '- Do not resolve emails or phones unless asked.',
+            : '- Do not resolve emails unless asked.',
           '- Finish with the real total from each response’s cost.amount_charged_usd, and where the file was written.',
         ].join('\n'),
       ),

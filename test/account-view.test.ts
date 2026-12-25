@@ -114,7 +114,7 @@ function schemaTexts(node: unknown, path = ''): Array<[string, string]> {
   );
 }
 
-const PEOPLE_PRICES = ['preview_usd_per_row', 'phone_usd_per_found_phone'];
+const PEOPLE_PRICES = ['preview_usd_per_row'];
 
 for (const [era, mode] of [
   ['2025-11-25', 'legacy'],
@@ -229,7 +229,6 @@ for (const [era, mode] of [
       const bulk: any = tools.find(t => t.name === 'start_bulk_job');
       assert.deepEqual(bulk.inputSchema.properties.job_type.enum, [
         'email_find',
-        'phone_find',
         'enrich_leads',
         'enrich_companies',
       ]);
@@ -397,12 +396,12 @@ test('narrowToolsForLeadsOff leaves the full list untouched', () => {
     },
   ];
   const snapshot = structuredClone(full);
-  const narrowed = narrowToolsForLeadsOff(full, { generate_email: 'by name', start_bulk_job: 'bulk' });
+  const narrowed = narrowToolsForLeadsOff(full);
   assert.deepEqual(full, snapshot, 'the SDK list is not mutated');
   assert.deepEqual(
     narrowed.map(t => t.name),
     ['generate_email'],
   );
-  assert.equal(narrowed[0].description, 'by name');
+  assert.match(narrowed[0].description, /first name, last name and company domain/);
   assert.equal(narrowed[0].inputSchema.properties.lead_id, undefined);
 });

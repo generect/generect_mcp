@@ -6,7 +6,7 @@
 
 <p align="center">
   Company data, work emails and email verification for AI agents.<br>
-  Counting companies and thin company rows are free. You pay per result, with no subscription.
+  Counting companies and short company rows are free. The rest is paid only when something is found.
 </p>
 
 <p align="center">
@@ -23,13 +23,13 @@
 
 ## What it does
 
-Generect is a B2B company data and work email platform (web app, API and MCP server) with pay-as-you-go pricing: you pay per result (such as a valid email found or a company record found), and no subscription or annual contract is required.
+Generect is a B2B company data and work email platform (web app, API and MCP server). The search by description runs on the credits of a [plan](https://generect.com/pricing), and the Free plan has 1,250 of them a month. Company records, work emails and email checks are paid per result from a separate balance in US dollars.
 
 This server gives Claude, ChatGPT, Grok Build (formerly Cursor) or your own agent access to Generect: find companies from a description in plain words, each one checked on its own website, search and count companies by industry, size, location and type, enrich a company from its domain or name, find a person's work email from their first name, last name and company domain, and verify email addresses.
 
 - **Free to explore.** Counting companies is free, and so is a company search with thin rows (name, industry, size, HQ), up to a daily row quota per account.
 - **Pay for what you keep.** Emails are billed only when a valid one is found, company records per record found, verification per address checked.
-- **No surprise bills.** Every tool says up front whether it costs money, every response carries a `cost` block with the amount actually charged, and calls above a spend ceiling need an explicit confirmation. Tools that can charge are not marked read-only, so Claude and other hosts ask before running them (choose "Always allow" for the ones you trust); counting, balance and health run without asking.
+- **You see what it costs.** Every tool says whether it costs money, and every response carries a `cost` block with the amount actually charged. Tools that can charge are not marked read-only, so Claude and other hosts ask before running them (choose "Always allow" for the ones you trust); counting, balance and health run without asking.
 - **Safe to try.** A test key returns realistic fictional data at real speed and charges nothing.
 - **Interactive in the chat.** In Claude, ChatGPT and other hosts that support MCP Apps, results come back as cards you can act on: a market size card with prices, company cards and tables, the emails found, your balance.
 
@@ -125,7 +125,7 @@ Hosts that support the [MCP Apps](https://modelcontextprotocol.io/extensions/app
 | `search_companies` | Company cards and a table |
 | `enrich_company` | A company card with its website |
 | `generate_email` | Which emails were found and what it cost |
-| `get_balance` | Balance, this month's spend and your per-operation prices |
+| `get_balance` | Plan credits, balance and your price for each operation |
 
 The views follow the host's theme (light and dark), fonts and layout, and work on phones. Results from a test key are labelled as fictional.
 
@@ -137,7 +137,7 @@ The views follow the host's theme (light and dark), fonts and layout, and work o
 |------|--------------|
 | `count_companies` | How many companies match an ICP (industry, size, location, type), and what the next step costs at your rates. |
 | `search_companies` | Companies matching an ICP. Free with the default thin rows (database mode, daily quota). |
-| `get_balance` | Balance, your real per-operation prices, and optionally spend by operation or by token. |
+| `get_balance` | Plan credits, balance, your price for each operation, and optionally spend by operation or by token. |
 | `get_bulk_job` | Poll a bulk job (the work was billed at submit time); waits up to `wait_seconds` (default 20) while it runs. |
 | `list_webhooks`, `create_webhook`, `update_webhook`, `delete_webhook`, `test_webhook` | Manage the webhook endpoints that receive bulk-job completion events. |
 | `health` | Liveness and credential check against a free endpoint. Safe for monitors. |
@@ -165,7 +165,7 @@ count_companies (free)  →  search_companies, thin rows (free)  →  enrich_com
 
 ### Which tools an account sees
 
-The server asks the Generect API once per key what the account has access to (`GET /api/auth/users/me/`, free, cached for 5 minutes) and lists the tools that fit it.
+The server asks the Generect API once per key what the account has access to (`GET /api/auth/users/me/`, free, cached for 5 minutes) and lists the tools that fit it. An account without people data access, which is every new account, sees the company, email and account tools only, without the realtime mode described below.
 
 - A call the account has no access to is refused by the API with HTTP 403 before anything is looked up or charged. The tool result carries the API's message and what the account can do instead.
 - When the API cannot be asked (a timeout, an error), the server does not shorten the list. The API still refuses such calls on its own.
@@ -175,7 +175,7 @@ The server asks the Generect API once per key what the account has access to (`G
 
 `search_companies` takes `detail`:
 
-- left out (default): thin rows while the free tier is available. Once it is not (quota spent, a custom-contract account), the search continues with full rows billed per row and says so in `thin_unavailable`.
+- left out (default): thin rows while the free tier is available. Once it is not (quota spent, a custom-contract account), an account with people data access continues with full rows billed per row, and the answer says so in `thin_unavailable`. For every other account the search stops there and charges nothing.
 - `"thin"`: free rows only. Never billed and never escalated to realtime; a spent quota returns a 429.
 - `"full"`: the whole record, billed per row.
 

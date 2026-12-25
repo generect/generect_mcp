@@ -7,6 +7,7 @@ import { createMcpServer } from '../src/mcp-server.ts';
 import { resetPriceBookCache } from '../src/pricing.ts';
 import { TOOL_META, TOOL_ORDER } from '../src/tool-meta.ts';
 import { DESCRIPTION_SEARCH_PATH, PEOPLE_TOOLS, resetAccountAccessCache } from '../src/access.ts';
+import { LEADS_OFF_TEXTS } from '../src/leads-off-texts.ts';
 import { LISTED_TOOLS } from './helpers.ts';
 
 // What the Claude directory portal (claude.ai/directory/manage, step "Tools")
@@ -19,18 +20,21 @@ import { LISTED_TOOLS } from './helpers.ts';
 // src/account-view.ts). The portal reads whichever list the reviewer's account gets,
 // so every check below runs on both.
 // `chosen`: the API also opened the company search by description for the account (PVP-20).
-type View = 'all' | 'leads_off' | 'chosen';
+// `new_account`: both, the way every account of the new app is (PVP-137).
+type View = 'all' | 'leads_off' | 'chosen' | 'new_account';
+
+const noPeople = (view: View) => view === 'leads_off' || view === 'new_account';
 
 function handler(view: View) {
   resetPriceBookCache();
   resetAccountAccessCache();
   const api = (async (url: string, init?: RequestInit) => {
     if (String(url).endsWith(DESCRIPTION_SEARCH_PATH) && init?.method === 'GET')
-      return new Response('{}', { status: view === 'chosen' ? 405 : 404 });
+      return new Response('{}', { status: view === 'chosen' || view === 'new_account' ? 405 : 404 });
     return new Response(
       JSON.stringify(
         /\/api\/auth\/users\/me\/$/.test(String(url))
-          ? { id: 1, email: 'reviewer@example.test', leads_off: view === 'leads_off' }
+          ? { id: 1, email: 'reviewer@example.test', leads_off: noPeople(view) }
           : { data: {}, meta: { amount_charged: 0 } },
       ),
       {
@@ -73,6 +77,7 @@ for (const [era, mode, view] of [
   ['2026-07-28, no people data', { pin: '2026-07-28' }, 'leads_off'],
   ['2025-11-25, no people data', 'legacy', 'leads_off'],
   ['2026-07-28, chosen account', { pin: '2026-07-28' }, 'chosen'],
+  ['2026-07-28, new account', { pin: '2026-07-28' }, 'new_account'],
 ] as const) {
   test(`directory portal (${era}): every tool carries annotations.title`, async () => {
     const tools = await listTools(mode as any, view);
@@ -80,12 +85,13 @@ for (const [era, mode, view] of [
       all: LISTED_TOOLS.length,
       leads_off: LISTED_TOOLS.length - PEOPLE_TOOLS.size,
       chosen: TOOL_ORDER.length,
+      new_account: TOOL_ORDER.length - PEOPLE_TOOLS.size,
     };
     assert.equal(tools.length, expected[view]);
     for (const t of tools) {
       assert.equal(
         t.annotations?.title,
-        TOOL_META[t.name as keyof typeof TOOL_META].title,
+        (noPeople(view) && LEADS_OFF_TEXTS[t.name]?.title) || TOOL_META[t.name as keyof typeof TOOL_META].title,
         `${t.name} annotations.title`,
       );
       assert.equal(t.title, t.annotations.title, `${t.name}: the two titles must agree`);

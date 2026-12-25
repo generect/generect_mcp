@@ -62,7 +62,6 @@ const EST = {
   search_usd_per_row: 0.0067,
   search_cost_for: { '10_rows': 0.067, '25_rows': 0.1675, '100_rows': 0.67 },
   email_usd_per_valid_email: 0.02,
-  phone_usd_per_found_phone: 0.4,
 };
 
 const SCENARIOS = {
@@ -285,7 +284,26 @@ const SCENARIOS = {
       balance_usd: 248.4,
       used_this_month_usd: 31.75,
       cost: { amount_charged_usd: 0 },
-      your_prices_usd: { search_thin: 0, search_database: 0.0067, email_find: 0.02, phone_find: 0.4 },
+      your_prices_usd: { search_thin: 0, search_database: 0.0067, email_find: 0.02 },
+    }),
+  },
+  // An account of the company search: its credits first, the money for records and emails beside.
+  'balance-plan': {
+    toolName: 'get_balance',
+    result: sc({
+      email: 'you@example.com',
+      plan_credits: {
+        plan: 'Free',
+        credits_left: 1210,
+        credits_per_month: 1250,
+        renews_at: '2027-01-01T00:00:00Z',
+        credits_per_matching_company: 10,
+      },
+      balance_usd: 9.91,
+      used_this_month_usd: 0,
+      cost: { amount_charged_usd: 0 },
+      your_prices_usd: { search_database: 0.02, enrich_database: 0.02, email_find: 0.02, email_validate: 0.005 },
+      prices_source: 'account prices',
     }),
   },
   // A test key: the emails found in the view must reach the model marked as fictional.

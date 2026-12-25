@@ -179,8 +179,6 @@ export function audienceView(toolName: string | undefined, args: any, data: any,
     facts.push(fact(`First 25 ${noun}`, usd(est.search_cost_for['25_rows'], fmt)));
   if (!companies && est.email_usd_per_valid_email != null)
     facts.push(fact('Work email', `${usd(est.email_usd_per_valid_email, fmt)} / valid`));
-  if (!companies && est.phone_usd_per_found_phone != null)
-    facts.push(fact('Phone', `${usd(est.phone_usd_per_found_phone, fmt)} / found`));
 
   const zero = count === 0;
   const body = zero
@@ -563,9 +561,7 @@ function companyProfile(c: any, data: any, fmt: Fmt): string {
     data.people_data === false
       ? ''
       : `<button class="primary" data-action="people-at-company" data-name="${esc(name ?? '')}">Find decision makers</button>`
-  }${
-    url ? `<button data-action="open-link" data-url="${esc(url)}">Website</button>` : ''
-  }</div>`;
+  }${url ? `<button data-action="open-link" data-url="${esc(url)}">Website</button>` : ''}</div>`;
 }
 
 // ---------------------------------------------------------------------------
@@ -577,23 +573,31 @@ export function balanceView(data: any, fmt: Fmt = {}): string {
   const p = data.your_prices_usd ?? {};
   const prices = [
     ['Thin search row', p.search_thin],
-    ['Full row', p.search_database],
+    [data.plan_credits?.credits_left != null ? 'Company record' : 'Full row', p.search_database],
     ['Work email', p.email_find],
-    ['Phone', p.phone_find],
   ]
     .filter(([, v]) => v != null)
     .map(([k, v]) => fact(String(k), Number(v) === 0 ? 'Free' : usd(v, fmt)))
     .join('');
-  // The hero is the wallet; grants sit beside it, never added in (PRO-1749).
-  const split =
-    Number(data.grants_usd) > 0
-      ? `<div class="facts">${fact('Bonus and plan credit', usd(data.grants_usd, fmt))}</div>`
-      : '';
+  // The hero is the wallet; grants sit beside it, never added in (PRO-1749). On a plan of the
+  // company search it is the credits, and the money for records and emails sits beside (PVP-137).
+  const plan = data.plan_credits;
+  const [hero, label, split] =
+    plan?.credits_left != null
+      ? [
+          num(plan.credits_left, fmt),
+          // Credits of a coupon come on top of the month's, so there can be more left than a month has.
+          `${plan.credits_left > plan.credits_per_month ? '' : `of ${num(plan.credits_per_month, fmt)} `}credits left on ${plan.plan ?? 'the plan'}`,
+          fact('For records and emails', usd(data.balance_usd, fmt)),
+        ]
+      : [
+          usd(data.balance_usd, fmt),
+          data.used_this_month_usd != null ? `${usd(data.used_this_month_usd, fmt)} used this month` : 'available',
+          Number(data.grants_usd) > 0 ? fact('Bonus and plan credit', usd(data.grants_usd, fmt)) : '',
+        ];
   return `${header('Balance', data.email ? String(data.email) : '', costBadge(data, fmt))}<div class="hero">${esc(
-    usd(data.balance_usd, fmt),
-  )}</div><div class="hero-label">${
-    data.used_this_month_usd != null ? `${esc(usd(data.used_this_month_usd, fmt))} used this month` : 'available'
-  }</div>${split}${
+    hero,
+  )}</div><div class="hero-label">${esc(label)}</div>${split ? `<div class="facts">${split}</div>` : ''}${
     prices
       ? `<div class="section-title">${
           /^account (tier|prices)/.test(String(data.prices_source ?? '')) || data.prices_source == null

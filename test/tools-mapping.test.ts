@@ -499,20 +499,6 @@ test('validate_email: rejects an empty list before spending anything', async () 
   assert.ok(!calls.some(c => /validate/.test(c.url)));
 });
 
-test('find_phone: resolves the one-of identifier into the API shape', async () => {
-  const { tools, calls } = harness([
-    TIER_ROUTE,
-    { match: /phone\/find/, body: { data: { phone: '+123' }, meta: { amount_charged: 0.4 } } },
-  ]);
-  const r = out(await tools.find_phone({ first_name: 'Jordan', last_name: 'Ellis', company: 'stripe.com' }, EXTRA));
-  assert.deepEqual(calls.find(c => /phone/.test(c.url))!.body, {
-    first_name: 'Jordan',
-    last_name: 'Ellis',
-    company: 'stripe.com',
-  });
-  assert.equal(r.cost.amount_charged_usd, 0.4);
-});
-
 test('enrich_lead: exactly one identifier is required', async () => {
   const { tools, calls } = harness([TIER_ROUTE]);
   const both = await tools.enrich_lead({ id: 'x', email: 'a@b.com' }, EXTRA);
@@ -695,9 +681,9 @@ test('get_bulk_job: a job still running says it is not stuck, already paid, and 
 test('get_bulk_job: wait_seconds 0 answers at once', async () => {
   const { tools, calls } = harness([
     TIER_ROUTE,
-    { match: /phone\/find\/bulk\/job-7/, body: { data: null, meta: { job_id: 'job-7', status: 'pending' } } },
+    { match: /email\/find\/bulk\/job-7/, body: { data: null, meta: { job_id: 'job-7', status: 'pending' } } },
   ]);
-  const r = out(await tools.get_bulk_job({ job_type: 'phone_find', job_id: 'job-7', wait_seconds: 0 }, EXTRA));
+  const r = out(await tools.get_bulk_job({ job_type: 'email_find', job_id: 'job-7', wait_seconds: 0 }, EXTRA));
   assert.equal(calls.filter(c => /bulk/.test(c.url)).length, 1);
   assert.equal(r.still_running, true);
   assert.equal(r.waited_seconds, 0);
@@ -1105,13 +1091,24 @@ test('count_companies: a bad headcount bucket is caught locally instead of costi
 // Spend ceiling
 // ---------------------------------------------------------------------------
 
-test('start_bulk_job: a 50-phone job is refused above the per-call ceiling, before the job exists', async () => {
+// No list price reaches the ceiling in one call since phone lookup is gone (PVP-137); an account with
+// prices of its own can.
+const DEAR_ROUTE: Route = {
+  match: /tiers\/my-tier/,
+  body: { ...TIER, api_prices: { enrich_realtime: { price: 0.4, list_price: 0.04 } } },
+};
+const DEAR_JOB = {
+  job_type: 'enrich_companies',
+  mode: 'realtime',
+  items: Array.from({ length: 50 }, (_, i) => ({ domain: `company-${i}.test` })),
+};
+
+test('start_bulk_job: a job of 50 is refused above the per-call ceiling, before the job exists', async () => {
   const { tools, calls } = harness([
-    TIER_ROUTE,
-    { match: /phone\/find\/bulk/, body: { data: null, meta: { job_id: 'j' } } },
+    DEAR_ROUTE,
+    { match: /companies\/bulk/, body: { data: null, meta: { job_id: 'j' } } },
   ]);
-  const items = Array.from({ length: 50 }, (_, i) => ({ lead_id: `id-${i}` }));
-  const r = out(await tools.start_bulk_job({ job_type: 'phone_find', items }, EXTRA));
+  const r = out(await tools.start_bulk_job(DEAR_JOB, EXTRA));
   assert.equal(r.status, 'not_sent');
   assert.equal(r.spend_guard.worst_case_usd, 20, '50 x $0.40');
   assert.ok(!calls.some(c => /bulk/.test(c.url)), 'the cost is reserved at submit time — there is nothing to undo');
@@ -1119,11 +1116,10 @@ test('start_bulk_job: a 50-phone job is refused above the per-call ceiling, befo
 
 test('start_bulk_job: explicit confirm_spend_usd lets the same job through', async () => {
   const { tools, calls } = harness([
-    TIER_ROUTE,
-    { match: /phone\/find\/bulk/, body: { data: null, meta: { job_id: 'j' } } },
+    DEAR_ROUTE,
+    { match: /companies\/bulk/, body: { data: null, meta: { job_id: 'j' } } },
   ]);
-  const items = Array.from({ length: 50 }, (_, i) => ({ lead_id: `id-${i}` }));
-  const r = out(await tools.start_bulk_job({ job_type: 'phone_find', items, confirm_spend_usd: 20 }, EXTRA));
+  const r = out(await tools.start_bulk_job({ ...DEAR_JOB, confirm_spend_usd: 20 }, EXTRA));
   assert.equal(r.submitted, 50);
   assert.ok(calls.some(c => /bulk/.test(c.url)));
 });
@@ -1228,7 +1224,7 @@ test('every tool that can charge asks first; only webhook management is destruct
     // The directory needs an explicit hint either way.
     assert.equal(typeof (a.readOnlyHint === false ? a.destructiveHint : a.readOnlyHint), 'boolean', `${n} hint`);
   }
-  // Bulk-job completion events carry the results (emails, phones) in their body,
+  // Bulk-job completion events carry the results (emails, records) in their body,
   // so creating or redirecting a webhook decides where paid data is sent: Claude
   // confirms every such call. Only the test event (no data) stays a plain write.
   const destructive = TOOL_ORDER.filter(n => TOOL_META[n].annotations.destructiveHint === true);
@@ -1273,8 +1269,6 @@ test("every successful payload validates against the tool's own output schema", 
     },
     { match: /email\/find\/bulk/, body: { data: null, meta: { job_id: 'j', status: 'pending' } } },
     { match: /email\/find/, body: { data: { email: 'a@b.com' }, meta: { amount_charged: 0.02 } } },
-    { match: /phone\/find\/bulk/, body: { data: null, meta: { job_id: 'j' } } },
-    { match: /phone\/find/, body: { data: { phone: '+1' }, meta: { amount_charged: 0.4 } } },
     { match: /profile\/resolve/, body: { data: { id: 'ACwAAA1' }, meta: { amount_charged: 0.0005 } } },
     { match: /webhooks/, body: { data: [] } },
     { match: /bulk\//, body: { data: [], meta: { status: 'completed' } } },
@@ -1295,7 +1289,6 @@ test("every successful payload validates against the tool's own output schema", 
     get_lead_by_url: { url: 'https://linkedin.com/in/x' },
     generate_email: { lead_id: 'ACwAAA1' },
     validate_email: { emails: ['a@b.com'] },
-    find_phone: { lead_id: 'ACwAAA1' },
     start_bulk_job: { job_type: 'email_find', items: [{ lead_id: 'a' }] },
     get_bulk_job: { job_type: 'email_find', job_id: 'j', wait_seconds: 0 },
     list_webhooks: {},
@@ -1562,7 +1555,7 @@ test('search_leads: an EXPLICIT thin against an API without the tier is an error
     const r = await tools[tool](args, EXTRA);
     assert.equal(r.isError, true, tool);
     assert.ok(!calls.some(c => /realtime/.test(c.url)), `${tool} escalated to realtime over \`detail\``);
-    assert.match(out(r).next_step, /asked for detail "thin" explicitly/, tool);
+    assert.match(out(r).next_step, /Free rows .* are not available for this account/, tool);
   }
 });
 
@@ -1627,7 +1620,7 @@ test('search_leads: an EXPLICIT thin that is refused is an error, never a full-p
   ]);
   const r = await tools.search_leads({ job_titles: ['CEO'], detail: 'thin' }, EXTRA);
   assert.equal(r.isError, true);
-  assert.match(out(r).next_step, /asked for detail "thin" explicitly/);
+  assert.match(out(r).next_step, /Free rows .* are not available for this account/);
   assert.equal(calls.filter(c => /search/.test(c.url)).length, 1);
 });
 
@@ -1806,7 +1799,6 @@ test('list prices are the backend base prices, and descriptions quote them', asy
     preview: 0.002,
     email_find: 0.02,
     email_validate: 0.005,
-    phone_find: 0.4,
     profile_resolve: 0.0005,
   };
   for (const [op, usd] of Object.entries(expected)) assert.equal(listPrice(op as Operation), usd, op);
@@ -1857,7 +1849,6 @@ const apiPrices = (email: number) => ({
   enrich_realtime: { price: 0.035, list_price: 0.04 },
   email_finder: { price: email, list_price: 0.02 },
   email_validation: { price: 0.004, list_price: 0.005 },
-  phones: { price: 0.35, list_price: 0.4 },
   preview: { price: 0.001, list_price: 0.002 },
   profile_resolve: { price: 0.0004, list_price: 0.0005 },
 });
@@ -1872,7 +1863,6 @@ test('price book: asks my-tier for api_prices and quotes them over the tier inpu
   // The charge's own number, not tier 3's api_email_finder input (0.02).
   assert.equal(r.your_prices_usd.email_find, 0.011);
   assert.equal(r.your_prices_usd.search_database, 0.005);
-  assert.equal(r.your_prices_usd.phone_find, 0.35);
   assert.equal(r.your_prices_usd.search_realtime, 0.03);
   assert.equal(r.your_prices_usd.count_realtime, 0.03);
   assert.equal(r.your_prices_usd.enrich_database, 0.006);
@@ -1912,21 +1902,21 @@ test('price book: without a tier, prices that do not cover every operation are l
 
 test('price book: a null or empty price is no price, never $0', async () => {
   const holes: any = apiPrices(0.01);
-  holes.phones = { price: null, list_price: 0.4 };
+  holes.preview = { price: null, list_price: 0.002 };
   const { tools } = harness([{ match: /tiers\/my-tier/, body: { current_tier: null, api_prices: holes } }, ACCOUNT_ME]);
   const r = out(await tools.get_balance({}, EXTRA));
-  // Incomplete without a tier: the honest fallback, not a free phone lookup.
-  assert.equal(r.your_prices_usd.phone_find, listPrice('phone_find'));
+  // Incomplete without a tier: the honest fallback, not a free preview.
+  assert.equal(r.your_prices_usd.preview, listPrice('preview'));
   assert.match(r.prices_source, /^published list prices/);
   const tiered = harness([
     {
       match: /tiers\/my-tier/,
-      body: { current_tier: { name: '2', service_prices: { phones: '' } }, api_prices: holes },
+      body: { current_tier: { name: '2', service_prices: { api_preview: '' } }, api_prices: holes },
     },
     ACCOUNT_ME,
   ]);
   const t = out(await tiered.tools.get_balance({}, EXTRA));
-  assert.equal(t.your_prices_usd.phone_find, listPrice('phone_find'));
+  assert.equal(t.your_prices_usd.preview, listPrice('preview'));
   assert.equal(t.your_prices_usd.email_find, 0.01);
 });
 
@@ -1942,7 +1932,7 @@ test('price book: a price written as a decimal string still counts, as before 0.
             api_preview: '1E-3',
             api_email_finder: '.01',
             api_email_validation: '5.',
-            phones: 'n/a',
+            api_profile_resolve: 'n/a',
             api_realtime: '0x10',
           },
         },
@@ -1956,7 +1946,7 @@ test('price book: a price written as a decimal string still counts, as before 0.
   assert.equal(r.your_prices_usd.email_find, 0.01);
   assert.equal(r.your_prices_usd.email_validate, 5);
   // Not a decimal: the list price, never NaN, $0 or 16.
-  assert.equal(r.your_prices_usd.phone_find, listPrice('phone_find'));
+  assert.equal(r.your_prices_usd.profile_resolve, listPrice('profile_resolve'));
   assert.equal(r.your_prices_usd.search_realtime, listPrice('search_realtime'));
   const strings: any = Object.fromEntries(
     Object.entries(apiPrices(0.01)).map(([key, value]) => [key, { ...value, price: String(value.price) }]),
@@ -2073,6 +2063,7 @@ test('pricing resource: a contract account reads its negotiated prices, not a ti
       resolveAuthHeader: async () => 'Token k',
       apiHeaders: () => ({}),
       priceBook: book(b),
+      noPeopleData: async () => false,
     });
     const res = await read['generect-pricing'](new URL('generect://account/pricing'), {});
     return JSON.parse(res.contents[0].text).note;
@@ -2348,7 +2339,7 @@ test('answers that are not errors pass the client schema check: refusals, guards
   // successes, so a key their schema does not list turns the refusal into a protocol error and
   // the agent never reads why. Found on 03.12 by a pass over every result() in src/tools.ts.
   const { tools } = harness([
-    TIER_ROUTE,
+    DEAR_ROUTE,
     {
       match: /\/profile\/resolve\/bulk\//,
       body: {
@@ -2384,8 +2375,8 @@ test('answers that are not errors pass the client schema check: refusals, guards
     ],
     [
       'start_bulk_job',
-      'a 50-phone job above the spend ceiling',
-      { job_type: 'phone_find', items: Array.from({ length: 50 }, (_, i) => ({ lead_id: `id-${i}` })) },
+      'a job above the spend ceiling',
+      DEAR_JOB,
       r => assert.equal(r.spend_guard.worst_case_usd, 20),
     ],
     [
@@ -2436,14 +2427,12 @@ test('a 403 leads_off on any people tool becomes plain words and a next step, no
     TIER_ROUTE,
     { match: /search\/database\/leads\/$/, ...refusal },
     { match: /enrich\/database\/lead\//, ...refusal },
-    { match: /phone\/find/, ...refusal },
     { match: /profile\/resolve/, ...refusal },
     { match: /preview\/leads/, ...refusal },
   ]);
   for (const [tool, args] of [
     ['search_leads', { job_titles: ['CEO'], detail: 'thin' }],
     ['enrich_lead', { id: '1' }],
-    ['find_phone', { lead_id: '1' }],
     ['normalize_profile_url', { url: 'https://www.linkedin.com/in/x/' }],
     ['preview_leads', { job_titles: ['CEO'] }],
   ] as const) {
