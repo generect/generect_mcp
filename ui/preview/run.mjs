@@ -287,6 +287,25 @@ const SCENARIOS = {
       your_prices_usd: { search_thin: 0, search_database: 0.0067, email_find: 0.02 },
     }),
   },
+  // An account of the company search: its credits first, the money for records and emails beside.
+  'balance-plan': {
+    toolName: 'get_balance',
+    result: sc({
+      email: 'you@example.com',
+      plan_credits: {
+        plan: 'Free',
+        credits_left: 1210,
+        credits_per_month: 1250,
+        renews_at: '2027-01-01T00:00:00Z',
+        credits_per_matching_company: 10,
+      },
+      balance_usd: 9.91,
+      used_this_month_usd: 0,
+      cost: { amount_charged_usd: 0 },
+      your_prices_usd: { search_database: 0.02, enrich_database: 0.02, email_find: 0.02, email_validate: 0.005 },
+      prices_source: 'account prices',
+    }),
+  },
   // A test key: the emails found in the view must reach the model marked as fictional.
   'test-mode': {
     width: 1100,
