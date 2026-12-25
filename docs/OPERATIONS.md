@@ -43,6 +43,21 @@ Since 0.16.0 (PRO-2526) the tool and prompt lists depend on the account. An acco
 - **Company tools** (`count_companies`, `search_companies`, `enrich_company`) ask the same cached lookup while their own API call runs, so a long session past the 5-minute cache gets the right answer too. For an account without people data, company results carry `people_data: false` (the MCP Apps company views then drop their "Find decision makers" button), and the `next_step_estimate` of `count_companies` leaves out the preview and phone prices. A failed lookup changes nothing.
 - **Tests.** `test/account-view.test.ts` runs the three cases (leads_off true, false, users/me failing) through the production Express app in both protocol eras and through a stdio-style server; `test/directory-portal.test.ts` runs the directory checks on both lists.
 
+## Company search without an account (`/companies`)
+
+At `/companies` an agent searches before its person has an account (PVP-91, `src/guest.ts`, `src/guest-routes.ts`). There is one tool there, `ai_company_search`. `/mcp` is as it was, and so is `/companies` for a caller who sends a key of their own.
+
+- **How it works.** The server calls the API with the key of one account of ours and says who asks: the conversation (a UUID in the address) and the person behind it (`X-Generect-Person`, an HMAC of the IP address; behind Claude and ChatGPT, where one address serves everybody, of the host's user id or the conversation). The API gives a person a few searches a day and then answers `429 guest_limit`.
+- **Signing in.** Every answer has `guest.sign_in_url` (`/connect/<code>`). It opens the consent page (see [Brokered consent](#brokered-consent-which-product-ui-approves-the-connection)). After the approval the searches of that conversation move to the account, and the conversation goes on with its key for up to 24 hours. A new conversation starts without the account; an agent that should stay signed in connects to `/mcp`.
+- **No 401 and no protected-resource metadata there**, on purpose: with either of them a host asks for a sign-in first.
+- **In memory.** Conversations and links live in the process. After a restart a link stops working and the next answer has a new one.
+
+| Var | Effect |
+|-----|--------|
+| `MCP_GUEST_API_KEY` | The key of the guest account. Without it, or without `MCP_CONSENT_URL`, `/companies` and `/connect` do not exist |
+
+The API needs its side open too: the task flag `pvp-91`, the account's email in Config as `guest_search_account`, and the AI search open for that account. To close it, unset the variable and restart, or delete the Config row: then the tool says that searching without an account is closed and names `/mcp`.
+
 ## MCP Apps view
 
 `ui/` holds the interactive view hosts render for tools listed in `UI_TOOLS` (`src/ui.ts`). Those tools carry `_meta.ui.resourceUri: "ui://generect/app.html"`; the resource is one self-contained HTML page that picks its view from the tool name (`ui/main.ts`) and renders the tool's own `structuredContent` with pure functions (`ui/views.ts`, unit-tested in `test/ui-views.test.ts`).

@@ -4,7 +4,7 @@ import { UI_RESOURCE_URI, UI_TOOLS } from './ui.js';
 import { z } from 'zod';
 import { randomUUID } from 'node:crypto';
 import { verifyAccessToken, extractApiToken } from './auth/jwt.js';
-import { requestHeader, progressToken, notifier } from './context.js';
+import { requestHeader, requestMeta, progressToken, notifier } from './context.js';
 import { parseAuthHeader } from './auth/parse.js';
 import { toAuthHeader } from './auth/credential.js';
 import { annotate as annotateTestMode, isTestRequest } from './testmode.js';
@@ -30,6 +30,7 @@ import {
   LEADS_OFF_MESSAGE,
 } from './access.js';
 import { installAccountView } from './account-view.js';
+import { GUEST_TOOL, type GuestCaller } from './guest.js';
 import {
   checkVocabulary,
   applyCanonicalizations,
@@ -120,16 +121,18 @@ function previewResult(result: any) {
 // tools first, which is also the order we want a model to read them in.
 interface Registrar {
   add(name: string, description: string, schema: any, handler: (args: any, extra: any) => Promise<any>): void;
+  /** Registers what was added; for a guest only GUEST_TOOL. */
   flush(): void;
 }
 
-function createRegistrar(server: McpServer): Registrar {
+function createRegistrar(server: McpServer, forGuest = false): Registrar {
   const pending = new Map<string, { description: string; schema: any; handler: (a: any, e: any) => Promise<any> }>();
   return {
     add(name, description, schema, handler) {
       pending.set(name, { description, schema, handler });
     },
     flush() {
+      if (forGuest) for (const name of [...pending.keys()]) if (name !== GUEST_TOOL) pending.delete(name);
       const ordered = [
         ...TOOL_ORDER.filter(n => pending.has(n)),
         ...[...pending.keys()].filter(n => !TOOL_ORDER.includes(n)).sort(),
@@ -177,7 +180,9 @@ function createRegistrar(server: McpServer): Registrar {
                   // The directory policy (5E) asks for the title among the
                   // annotations as well as on the tool itself.
                   annotations: { title: meta.title, ...meta.annotations },
-                  outputSchema: z.object(meta.outputSchema),
+                  outputSchema: z.object(
+                    forGuest ? { ...meta.outputSchema, guest: z.any().optional() } : meta.outputSchema,
+                  ),
                 }
               : {}),
             description: entry.description,
@@ -988,6 +993,10 @@ function compactCompany(company: any) {
   };
 }
 
+/** Added to the description of ai_company_search where nobody has to be signed in. */
+const GUEST_SEARCH_TAIL =
+  ' No account, key or payment is needed for the free searches of the day. Every call is one search, the next page too. `guest` in the answer says how many are left and holds `sign_in_url`: once the person signs in there and approves, this conversation goes on with their account.';
+
 // ai_company_search: the API checks at most 25 companies in a call.
 const MAX_DESCRIBED = 25;
 const DEFAULT_DESCRIBED = 10;
@@ -1318,8 +1327,15 @@ const START_BULK_JOB_DESCRIPTION = `Submit up to 50 records for asynchronous pro
 
 const START_BULK_JOB_LEADS_OFF = `Submit up to 50 records for asynchronous processing and get a job_id back: work emails from first name, last name and company domain, or company enrichment. ${START_BULK_JOB_TAIL}`;
 
-export function registerTools(server: McpServer, fetcher: Fetcher, apiBase: string, apiKey: string) {
-  const registrar = createRegistrar(server);
+export function registerTools(
+  server: McpServer,
+  fetcher: Fetcher,
+  apiBase: string,
+  apiKey: string,
+  /** Set where nobody has to be signed in (src/guest.ts): one tool, and no key of the caller. */
+  guest?: GuestCaller,
+) {
+  const registrar = createRegistrar(server, guest !== undefined);
   async function resolveAuthHeader(extra: any): Promise<string> {
     const header = requestHeader(extra, 'authorization');
     const parsed = parseAuthHeader(header);
@@ -1851,7 +1867,8 @@ export function registerTools(server: McpServer, fetcher: Fetcher, apiBase: stri
   loggedTool(
     registrar,
     'ai_company_search',
-    'Companies found by what they do, make or sell, asked for in plain words in any language: "small companies in France that make cheese", "agencies that run cold outreach for SaaS", "who builds cargo bikes in Denmark". It covers the requests that search_companies cannot express, because no industry filter names the business: niches, specialties, potential customers of a product. Countries, sizes and years in the text become exact filters. Each company is then checked on its own website: `verdict` (match, unsure, no, unknown), `probability` from 0 to 1, a line about it and the sentence of the website that shows it, with a translation. The likeliest come first. A check of 10 websites usually takes 3 to 15 seconds, at most 45. `filters` in the answer is what the text was read as. `cost` says what the call charged.',
+    'Companies found by what they do, make or sell, asked for in plain words in any language: "small companies in France that make cheese", "agencies that run cold outreach for SaaS", "who builds cargo bikes in Denmark". It covers the requests that search_companies cannot express, because no industry filter names the business: niches, specialties, potential customers of a product. Countries, sizes and years in the text become exact filters. Each company is then checked on its own website: `verdict` (match, unsure, no, unknown), `probability` from 0 to 1, a line about it and the sentence of the website that shows it, with a translation. The likeliest come first. A check of 10 websites usually takes 3 to 15 seconds, at most 45. `filters` in the answer is what the text was read as. `cost` says what the call charged.' +
+      (guest ? GUEST_SEARCH_TAIL : ''),
     {
       query: z.string().min(1).max(2000).describe('The companies wanted, in plain words.'),
       limit_by: z
@@ -1872,29 +1889,42 @@ export function registerTools(server: McpServer, fetcher: Fetcher, apiBase: stri
         .boolean()
         .describe('Whether each company is checked on its website. Default true; false is faster and has no verdicts.')
         .optional(),
+      ...(guest?.sessionless
+        ? {
+            session: z
+              .string()
+              .describe('`guest.session` of the previous answer: keeps the searches of one conversation together.')
+              .optional(),
+          }
+        : {}),
       timeout_ms: PAGING.timeout_ms,
     },
     async (args, extra) => {
+      const visit = guest?.visit(args?.session, requestMeta(extra)?.['openai/subject']);
       try {
-        const Authorization = await resolveAuthHeader(extra);
+        const Authorization = visit?.authorization ?? (await resolveAuthHeader(extra));
         const headers = apiHeaders(Authorization);
         const limit = args?.limit_by ?? DEFAULT_DESCRIBED;
         const offset = args?.offset_by ?? 0;
-        const post = (path: string, body: unknown) =>
+        const post = (path: string, body: unknown, more?: Record<string, string>) =>
           callApi(
             fetcher,
             `${apiBase}${DESCRIPTION_SEARCH_PATH}${path}`,
-            { method: 'POST', headers, body: JSON.stringify(body) },
+            { method: 'POST', headers: { ...headers, ...more }, body: JSON.stringify(body) },
             timeoutOf(args),
           );
 
         return await withProgress(extra, 'ai_company_search', async () => {
-          const found = await post('', {
-            query: args.query,
-            limit_by: limit,
-            offset_by: offset,
-            ...(args?.filters ? { filters: args.filters } : {}),
-          });
+          const found = await post(
+            visit?.path ?? '',
+            {
+              query: args.query,
+              limit_by: limit,
+              offset_by: offset,
+              ...(args?.filters ? { filters: args.filters } : {}),
+            },
+            visit?.headers,
+          );
           const data = found?.data ?? {};
           const companies: any[] = Array.isArray(data.companies) ? data.companies : [];
 
@@ -1919,6 +1949,7 @@ export function registerTools(server: McpServer, fetcher: Fetcher, apiBase: stri
             request_id: data.request_id,
             status: data.status,
             ...(data.message ? { message: data.message } : {}),
+            ...(visit ? { guest: visit.receipt(found?.meta?.guest) } : {}),
             returned: companies.length,
             cost: chargedBy(found, checked),
             companies: companies
@@ -1936,12 +1967,15 @@ export function registerTools(server: McpServer, fetcher: Fetcher, apiBase: stri
                     offset_by: offset + limit,
                     ...(args?.filters ? { filters: args.filters } : {}),
                     ...(args?.check_websites === false ? { check_websites: false } : {}),
+                    ...(visit?.session ? { session: visit.session } : {}),
                   },
                 }
               : {}),
           });
         });
       } catch (err: any) {
+        const refusal = visit?.refusal(err);
+        if (refusal) return { ...result(refusal), isError: true } as any;
         // The API's 404 here is not "nothing found": the search is not open for this account.
         if (err?.status === 404) {
           return {
@@ -2852,6 +2886,8 @@ export function registerTools(server: McpServer, fetcher: Fetcher, apiBase: stri
 
   // Nothing is visible to a client until this runs — see createRegistrar.
   registrar.flush();
+  // The rest is about the account behind the key, and here there is none.
+  if (guest) return;
 
   // Vocabularies, live prices and account state as readable resources, plus the
   // workflow prompts. Both degrade to a no-op against a server double that does

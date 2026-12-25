@@ -13,6 +13,11 @@ export function requestHeader(ctx: any, name: string): string | undefined {
   return headers.get(name) ?? undefined;
 }
 
+/** The `_meta` of this request. */
+export function requestMeta(ctx: any): Record<string, unknown> | undefined {
+  return ctx?.mcpReq?._meta;
+}
+
 /** The progress token the client attached to this request, if it asked for progress. */
 export function progressToken(ctx: any): string | number | undefined {
   const token = ctx?.mcpReq?._meta?.progressToken;
