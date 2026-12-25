@@ -5,14 +5,11 @@ import { VERSION, SERVER_NAME } from './version.js';
 
 type Fetcher = typeof fetch;
 
-// The resource list depends on nothing per user or per request, so clients and
-// the caches in front of them may share it for a while. The tool and prompt lists
-// depend on the account since 0.16.0 (an account without people data sees fewer,
-// src/account-view.ts), so they may be kept only for the caller, and no longer than
+// The lists depend on the account (an account without people data sees fewer tools,
+// prompts and resources, src/account-view.ts), so they may be kept only for the caller, and no longer than
 // the server keeps its own answer about the account (src/access.ts, 5 minutes).
 // Protocol revision 2026-07-28 makes ttlMs/cacheScope mandatory on list results;
 // without a hint the SDK sends ttlMs 0 (do not cache). 2025-era responses omit them.
-export const LIST_CACHE = { ttlMs: 10 * 60 * 1000, cacheScope: 'public' as const };
 export const ACCOUNT_LIST_CACHE = { ttlMs: 5 * 60 * 1000, cacheScope: 'private' as const };
 
 /** One configured server instance; transports decide how many of them live. */
@@ -22,7 +19,7 @@ export function createMcpServer(fetcher: Fetcher, apiBase: string, apiKey: strin
     {
       cacheHints: {
         'tools/list': ACCOUNT_LIST_CACHE,
-        'resources/list': LIST_CACHE,
+        'resources/list': ACCOUNT_LIST_CACHE,
         'prompts/list': ACCOUNT_LIST_CACHE,
       },
     },

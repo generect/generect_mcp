@@ -14,7 +14,6 @@ export type Operation =
   | 'preview'
   | 'email_find'
   | 'email_validate'
-  | 'phone_find'
   | 'profile_resolve';
 
 // Tier 0 prices: the backend's base prices (PriceSetting, read on prod
@@ -36,7 +35,6 @@ const LIST_PRICE_USD: Record<Operation, number> = {
   preview: 0.002,
   email_find: 0.02,
   email_validate: 0.005,
-  phone_find: 0.4,
   // Its own service type (`api_profile_resolve`) rather than the cached rate it
   // used to share with enrich and search: one identity lookup, not a full
   // record. Flat across tiers — no ServicePrice row is seeded for it, and the
@@ -58,7 +56,6 @@ const BILLING_UNIT: Record<Operation, string> = {
   preview: 'per returned row',
   email_find: 'per VALID email found (a miss is free)',
   email_validate: 'per email submitted (every address is billed, whatever the verdict)',
-  phone_find: 'per phone found (a miss is free)',
   profile_resolve:
     'per resolved profile (an unresolvable reference is free; duplicates in one batch are billed per row)',
 };
@@ -70,7 +67,6 @@ const TIER_FIELD_TO_OPS: Record<string, Operation[]> = {
   api_preview: ['preview'],
   api_email_finder: ['email_find'],
   api_email_validation: ['email_validate'],
-  phones: ['phone_find'],
   // Absent from `service_prices` today, by design: the backend seeds no
   // ServicePrice row for this service type, so every tier pays the base price.
   // Mapped anyway — if a row is ever added, the account rate starts winning
@@ -91,7 +87,6 @@ const API_PRICE_TO_OPS: Record<string, Operation[]> = {
   enrich_realtime: ['enrich_realtime'],
   email_finder: ['email_find'],
   email_validation: ['email_validate'],
-  phones: ['phone_find'],
   preview: ['preview'],
   profile_resolve: ['profile_resolve'],
 };

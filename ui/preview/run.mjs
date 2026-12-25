@@ -62,7 +62,6 @@ const EST = {
   search_usd_per_row: 0.0067,
   search_cost_for: { '10_rows': 0.067, '25_rows': 0.1675, '100_rows': 0.67 },
   email_usd_per_valid_email: 0.02,
-  phone_usd_per_found_phone: 0.4,
 };
 
 const SCENARIOS = {
@@ -285,7 +284,7 @@ const SCENARIOS = {
       balance_usd: 248.4,
       used_this_month_usd: 31.75,
       cost: { amount_charged_usd: 0 },
-      your_prices_usd: { search_thin: 0, search_database: 0.0067, email_find: 0.02, phone_find: 0.4 },
+      your_prices_usd: { search_thin: 0, search_database: 0.0067, email_find: 0.02 },
     }),
   },
   // A test key: the emails found in the view must reach the model marked as fictional.
