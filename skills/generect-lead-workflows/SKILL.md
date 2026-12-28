@@ -36,8 +36,7 @@ count_companies (free)  →  search_companies (thin rows free, full rows per row
 | `validate_email` | per address **submitted**, every one, whatever the verdict |
 | `start_bulk_job` | per record, and the worst case is **reserved at submit time** |
 
-People search, people profiles and phone numbers are available only to accounts
-with people data access; this skill does not cover them.
+This skill covers companies, work emails and email verification.
 
 Do not hardcode prices. Call `get_balance`: it returns this account's real
 per-operation rates. Every tool response carries a `cost` block with the API's

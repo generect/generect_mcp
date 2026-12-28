@@ -24,7 +24,6 @@ export const PEOPLE_TOOLS: ReadonlySet<string> = new Set([
   'get_lead_by_url',
   'normalize_profile_url',
   'resolve_profile',
-  'find_phone',
 ]);
 
 /** Prompts whose procedure runs on the people tools above. Not listed to the same accounts. */
@@ -209,7 +208,7 @@ export const CHOSEN_ACCOUNT_TOOLS: ReadonlySet<string> = new Set(['ai_company_se
 /**
  * "Is the company search by description open for this credential?"
  *
- * Until 0.16.4 the question was a GET of the search itself, a POST: 405 to an account that has it,
+ * Until 0.17.1 the question was a GET of the search itself, a POST: 405 to an account that has it,
  * 404 to the rest. It worked, and left an error in the request log of every client that connected
  * (PVP-87). An API that does not have the access path yet answers it 404 to everybody, and only
  * such an API is still asked the old way.

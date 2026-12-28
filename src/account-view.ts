@@ -1,15 +1,17 @@
 import type { McpServer } from '@modelcontextprotocol/server';
 import { CHOSEN_ACCOUNT_TOOLS, PEOPLE_PROMPTS, PEOPLE_TOOLS } from './access.js';
+import { LEADS_OFF_FILTER_TEXTS, LEADS_OFF_TEXTS } from './leads-off-texts.js';
+import { PEOPLE_VOCABULARIES, vocabularyUri } from './resources.js';
 
 // ---------------------------------------------------------------------------
-// The tool and prompt lists an account without people data sees (PRO-2526)
+// The lists an account without people data sees (PRO-2526, PVP-137)
 // ---------------------------------------------------------------------------
-// Every tool stays registered, so a call that reaches a hidden tool is answered
-// (by the API's 403 leads_off, turned into a plain next step in tools.ts). Only
-// what is LISTED changes: the people tools and the prompts built on them are
-// left out, and the tools both kinds of account share lose the inputs that name
-// a person we hold (generate_email by lead_id or LinkedIn URL) and the job types
-// that return people data (phones, people enrichment).
+// Every tool stays registered with every parameter, so a call that reaches a hidden
+// tool or parameter is answered as before (by the API's 403 leads_off, turned into a
+// plain next step in tools.ts). Only what is LISTED changes: the people tools, their
+// prompts and vocabularies are left out, the shared tools lose the inputs and job
+// types about people, and the company tools lose the live mode with its filters.
+// The texts are in leads-off-texts.ts.
 
 /** Bulk job types that return no people data. */
 const COMPANY_AND_EMAIL_JOBS = ['email_find', 'enrich_companies'];
@@ -17,71 +19,62 @@ const COMPANY_AND_EMAIL_JOBS = ['email_find', 'enrich_companies'];
 const COMPANY_AND_EMAIL_EVENTS = ['email.find.bulk.completed', 'enrich.company.bulk.completed'];
 /** generate_email inputs that name a person Generect holds; the API refuses them for these accounts. */
 const PERSON_INPUTS = ['lead_id', 'linkedin_url'];
+/** The live mode, and the approval of a charge that no call without it can reach. */
+const LIVE_INPUTS = ['mode', 'confirm_spend_usd'];
 
-/** Tool descriptions that differ for an account without people data. */
-export interface LeadsOffTexts {
-  generate_email: string;
-  start_bulk_job: string;
-}
+/** Tools that are gone, and what a client that still has them in its list is told. */
+export const RETIRED_TOOLS: Record<string, string> = {
+  find_phone: 'Generect no longer finds phone numbers. Nothing was looked up and nothing was charged.',
+};
 
 function narrowEnum(schema: any, allowed: string[]): void {
   if (Array.isArray(schema?.enum)) schema.enum = schema.enum.filter((v: unknown) => allowed.includes(String(v)));
 }
 
+/** Filters of the live mode, retired parameters and second names of a parameter. */
+const isHiddenInput = (name: string, text: string) =>
+  LIVE_INPUTS.includes(name) || /Realtime only|^DEPRECATED|^Alias for/.test(text);
+
+function narrowTool(listed: any): any {
+  const tool = structuredClone(listed);
+  const props: Record<string, any> = tool.inputSchema?.properties ?? {};
+
+  if (tool.name === 'generate_email') {
+    const person = props.candidates?.items;
+    for (const key of PERSON_INPUTS) {
+      delete props[key];
+      delete person?.properties?.[key];
+    }
+    if (person) person.description = 'One person: {first_name, last_name, domain}, middle_name optional.';
+  }
+  narrowEnum(props.job_type, COMPANY_AND_EMAIL_JOBS);
+  narrowEnum(props.events?.items, COMPANY_AND_EMAIL_EVENTS);
+
+  const texts = LEADS_OFF_TEXTS[tool.name] ?? {};
+  for (const [name, prop] of Object.entries(props)) {
+    if (isHiddenInput(name, String(prop?.description ?? ''))) delete props[name];
+    else {
+      const text = texts.params?.[name] ?? LEADS_OFF_FILTER_TEXTS[name];
+      if (text) prop.description = text;
+    }
+  }
+  if (texts.description) tool.description = texts.description;
+  if (texts.title) {
+    tool.title = texts.title;
+    if (tool.annotations) tool.annotations.title = texts.title;
+  }
+  return tool;
+}
+
 /**
- * The tools/list result for an account the API marks `leads_off`. Pure: the
- * tools it changes are copied, the input list is left as it was.
+ * The tools/list result for an account the API marks `leads_off`. Pure: the list it
+ * was given is left as it was. The search by description, what the account has the
+ * plan for, comes first.
  */
-export function narrowToolsForLeadsOff(tools: any[], texts: LeadsOffTexts): any[] {
-  return tools
-    .filter(tool => !PEOPLE_TOOLS.has(tool?.name))
-    .map(tool => {
-      switch (tool?.name) {
-        case 'generate_email': {
-          const t = structuredClone(tool);
-          t.description = texts.generate_email;
-          const props = t.inputSchema?.properties ?? {};
-          for (const key of PERSON_INPUTS) delete props[key];
-          const candidates = props.candidates;
-          if (candidates) {
-            candidates.description = 'Batch mode. Each entry names one person by first_name, last_name and domain.';
-            const item = candidates.items;
-            if (item?.properties) for (const key of PERSON_INPUTS) delete item.properties[key];
-            if (item) item.description = 'One person: {first_name, last_name, domain}, middle_name optional.';
-          }
-          return t;
-        }
-        case 'start_bulk_job': {
-          const t = structuredClone(tool);
-          t.description = texts.start_bulk_job;
-          const props = t.inputSchema?.properties ?? {};
-          if (props.job_type) {
-            narrowEnum(props.job_type, COMPANY_AND_EMAIL_JOBS);
-            props.job_type.description = 'What to do with the items: find work emails, or enrich companies.';
-          }
-          if (props.items) {
-            props.items.description =
-              'Max 50. email_find: {first_name, last_name, domain}. enrich_companies: {id} | {linkedin_url} | {domain} | {name}.';
-          }
-          if (props.mode)
-            props.mode.description = 'enrich_companies only: cached (cheaper) or live. Default "database".';
-          return t;
-        }
-        case 'get_bulk_job': {
-          const t = structuredClone(tool);
-          narrowEnum(t.inputSchema?.properties?.job_type, COMPANY_AND_EMAIL_JOBS);
-          return t;
-        }
-        case 'create_webhook':
-        case 'update_webhook': {
-          const t = structuredClone(tool);
-          narrowEnum(t.inputSchema?.properties?.events?.items, COMPANY_AND_EMAIL_EVENTS);
-          return t;
-        }
-        default:
-          return tool;
-      }
-    });
+export function narrowToolsForLeadsOff(tools: any[]): any[] {
+  const narrowed = tools.filter(tool => !PEOPLE_TOOLS.has(tool?.name)).map(narrowTool);
+  const isMain = (tool: any) => CHOSEN_ACCOUNT_TOOLS.has(tool.name);
+  return [...narrowed.filter(isMain), ...narrowed.filter(tool => !isMain(tool))];
 }
 
 /** The prompts/list result for the same accounts. */
@@ -89,38 +82,52 @@ export function narrowPromptsForLeadsOff(prompts: any[]): any[] {
   return prompts.filter(prompt => !PEOPLE_PROMPTS.has(prompt?.name));
 }
 
+/** The resources/list result for the same accounts: no vocabularies of filters they do not have. */
+export function narrowResourcesForLeadsOff(resources: any[]): any[] {
+  const hidden = new Set(PEOPLE_VOCABULARIES.map(vocabularyUri));
+  return resources.filter(resource => !hidden.has(resource?.uri));
+}
+
 /**
- * Wraps the SDK's own tools/list and prompts/list handlers: the SDK builds the
- * full list as always, and an account `leadsOffFor(ctx)` answers true for gets
- * the narrowed one. null (unknown) and false keep the full list. The tools for
- * chosen accounts are the other way round: listed only when `hasDescriptionSearch(ctx)`
- * is true (PVP-20). A server double without the SDK internals (tests) is left alone.
+ * Wraps the SDK's own list handlers: the SDK builds the full list as always, and an
+ * account `leadsOffFor(ctx)` answers true for gets the narrowed one. null (unknown)
+ * and false keep the full list. The tools for chosen accounts are the other way
+ * round: listed only when `hasDescriptionSearch(ctx)` is true (PVP-20). A call of a
+ * retired tool is answered here, for every account. A server double without the SDK
+ * internals (tests) is left alone.
  */
 export function installAccountView(
   server: McpServer,
   leadsOffFor: (ctx: unknown) => Promise<boolean | null>,
   hasDescriptionSearch: (ctx: unknown) => Promise<boolean | null>,
-  texts: LeadsOffTexts,
 ): void {
   const low: any = (server as any)?.server;
   if (!low || typeof low._getRequestHandler !== 'function' || typeof low.setRequestHandler !== 'function') return;
 
-  const wrap = (method: 'tools/list' | 'prompts/list', view: (listed: any, ctx: unknown) => Promise<any>) => {
-    const inner = low._getRequestHandler(method);
-    if (typeof inner !== 'function') return;
-    low.setRequestHandler(method, async (request: any, ctx: any) => view(await inner(request, ctx), ctx));
+  const wrap = (method: string, view: (inner: () => Promise<any>, ctx: unknown, request: any) => Promise<any>) => {
+    const handler = low._getRequestHandler(method);
+    if (typeof handler !== 'function') return;
+    low.setRequestHandler(method, async (request: any, ctx: any) => view(() => handler(request, ctx), ctx, request));
   };
+  const narrow = (method: string, key: string, narrowed: (items: any[]) => any[]) =>
+    wrap(method, async (inner, ctx) => {
+      const listed = await inner();
+      return (await leadsOffFor(ctx)) === true ? { ...listed, [key]: narrowed(listed?.[key] ?? []) } : listed;
+    });
 
-  wrap('tools/list', async (listed, ctx) => {
+  wrap('tools/list', async (inner, ctx) => {
+    const listed = await inner();
     const [leadsOff, chosen] = await Promise.all([leadsOffFor(ctx), hasDescriptionSearch(ctx)]);
     let tools: any[] = listed?.tools ?? [];
     if (chosen !== true) tools = tools.filter(tool => !CHOSEN_ACCOUNT_TOOLS.has(tool?.name));
-    if (leadsOff === true) tools = narrowToolsForLeadsOff(tools, texts);
+    if (leadsOff === true) tools = narrowToolsForLeadsOff(tools);
     return { ...listed, tools };
   });
-  wrap('prompts/list', async (listed, ctx) =>
-    (await leadsOffFor(ctx)) === true
-      ? { ...listed, prompts: narrowPromptsForLeadsOff(listed?.prompts ?? []) }
-      : listed,
-  );
+  narrow('prompts/list', 'prompts', narrowPromptsForLeadsOff);
+  narrow('resources/list', 'resources', narrowResourcesForLeadsOff);
+
+  wrap('tools/call', async (inner, _ctx, request) => {
+    const gone = Object.hasOwn(RETIRED_TOOLS, request?.params?.name) ? RETIRED_TOOLS[request.params.name] : undefined;
+    return gone ? { isError: true, content: [{ type: 'text', text: gone }] } : inner();
+  });
 }
