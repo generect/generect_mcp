@@ -1,3 +1,4 @@
+import { accountMoney, accountPrices } from './account-money.js';
 import { ResourceTemplate } from '@modelcontextprotocol/server';
 import type { McpServer } from '@modelcontextprotocol/server';
 import { INDUSTRIES, SENIORITIES, FUNCTIONS, COMPANY_TYPES, HEADCOUNTS, FOLLOWER_RANGES } from './vocabulary.js';
@@ -50,6 +51,11 @@ const KINDS = {
 
 type Kind = keyof typeof KINDS;
 
+/** Values of filters about people, or of the live mode: not listed to an account that has neither. */
+export const PEOPLE_VOCABULARIES: readonly Kind[] = ['seniorities', 'functions', 'follower-ranges'];
+
+export const vocabularyUri = (kind: string) => `generect://vocabulary/${kind}`;
+
 function isKind(value: string): value is Kind {
   return Object.prototype.hasOwnProperty.call(KINDS, value);
 }
@@ -67,6 +73,8 @@ export interface ResourceDeps {
   resolveAuthHeader: (extra: any) => Promise<string>;
   apiHeaders: (authorization: string) => Record<string, string>;
   priceBook: (authorization: string, headers: Record<string, string>) => Promise<any>;
+  /** Whether the API gives this account no people data (src/access.ts). */
+  noPeopleData: (authorization: string) => Promise<boolean>;
 }
 
 export function registerResources(server: McpServer, deps: ResourceDeps): void {
@@ -78,7 +86,7 @@ export function registerResources(server: McpServer, deps: ResourceDeps): void {
     new ResourceTemplate('generect://vocabulary/{kind}', {
       list: async () => ({
         resources: (Object.keys(KINDS) as Kind[]).map(kind => ({
-          uri: `generect://vocabulary/${kind}`,
+          uri: vocabularyUri(kind),
           name: `generect-vocabulary-${kind}`,
           title: KINDS[kind].title,
           description: KINDS[kind].describe(),
@@ -92,7 +100,7 @@ export function registerResources(server: McpServer, deps: ResourceDeps): void {
     {
       title: 'Generect filter vocabularies',
       description:
-        'The exact values the Generect API matches on: industries, seniorities, functions, company types, headcount buckets, follower ranges. Read this instead of guessing: an unknown industry or seniority returns a successful, empty, free result rather than an error.',
+        'The exact values the Generect API matches on, such as industries, company types and headcount buckets. Matching is exact: an unknown industry returns a successful, empty, free result rather than an error.',
       mimeType: 'application/json',
     },
     async (uri: URL, variables: Record<string, unknown>) => {
@@ -121,11 +129,14 @@ export function registerResources(server: McpServer, deps: ResourceDeps): void {
       try {
         const authorization = await deps.resolveAuthHeader(extra);
         const headers = deps.apiHeaders(authorization);
-        const book = await deps.priceBook(authorization, headers);
+        const [book, noPeople] = await Promise.all([
+          deps.priceBook(authorization, headers),
+          deps.noPeopleData(authorization),
+        ]);
         return json(uri.href, {
-          prices_usd: book.prices,
+          prices_usd: accountPrices(book, noPeople),
           account_specific: book.account_specific,
-          tier: book.tier ?? null,
+          ...(noPeople ? {} : { tier: book.tier ?? null }),
           note: !book.account_specific
             ? 'Could not read the account tier; these are published list prices.'
             : book.tiered === false
@@ -143,7 +154,7 @@ export function registerResources(server: McpServer, deps: ResourceDeps): void {
     'generect://account/balance',
     {
       title: 'Account balance and month-to-date usage',
-      description: 'Free read of the current balance, spend this month and Preview eligibility.',
+      description: 'Free read of the current balance and spend this month.',
       mimeType: 'application/json',
     },
     async (uri: URL, extra: any) => {
@@ -152,7 +163,10 @@ export function registerResources(server: McpServer, deps: ResourceDeps): void {
         const headers = deps.apiHeaders(authorization);
         const res = await deps.fetcher(`${deps.apiBase}/api/v1/accounts/me/`, { method: 'GET', headers });
         const data: any = await res.json();
-        return json(uri.href, data?.data ?? data);
+        const account = data?.data ?? data;
+        if (res.ok && (await deps.noPeopleData(authorization)))
+          return json(uri.href, { email: account?.email ?? null, ...accountMoney(account, true) });
+        return json(uri.href, account);
       } catch (err) {
         return json(uri.href, { error: String(err) });
       }

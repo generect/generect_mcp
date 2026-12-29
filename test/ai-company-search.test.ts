@@ -262,3 +262,36 @@ test('a refusal for want of money keeps its own words', async () => {
   assert.equal(r.isError, true);
   assert.match(JSON.parse(r.content[0].text).next_step, /out of credits/);
 });
+
+// PVM-26: an account of the new plans pays in credits, and the API says so on each row of the check.
+test('credits the API took are named in cost, next to the dollars', async () => {
+  checks = {
+    status: 200,
+    body: { ...CHECKED, data: CHECKED.data.map((row, i) => ({ ...row, credits: i === 0 ? 10 : 0 })) },
+  };
+  const { cost, not_checked } = (await call({ query: 'cheese makers in France' })).structuredContent;
+  assert.match(cost.billed, /^10 credits of the plan/);
+  assert.equal(cost.amount_charged_usd, 0);
+  assert.equal(not_checked, undefined);
+});
+
+test('no credits on the rows: cost says nothing about credits', async () => {
+  const { cost } = (await call({ query: 'cheese makers in France' })).structuredContent;
+  assert.equal(cost.billed, 'as the API reports for the search and the website check');
+});
+
+test('companies the API stopped reading are named, with the reason', async () => {
+  const [first, ...rest] = CHECKED.data;
+  for (const [stopped, reason] of [
+    ['credits', /no credits left this month/],
+    ['limit', /limit of matches in one search/],
+  ] as const) {
+    checks = {
+      status: 200,
+      body: { ...CHECKED, data: [first, ...rest.map(row => ({ company_id: row.company_id, stopped, credits: 0 }))] },
+    };
+    const { not_checked } = (await call({ query: 'cheese makers in France' })).structuredContent;
+    assert.match(not_checked, reason);
+    assert.match(not_checked, new RegExp(`^${rest.length} of ${CHECKED.data.length} companies were not checked`));
+  }
+});

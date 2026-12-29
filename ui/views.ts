@@ -156,6 +156,11 @@ function testNote(data: any): string {
     : '';
 }
 
+/** A line the tool wrote for the reader, e.g. why a list is short or empty (countAdvice, listNote in src/tools.ts). */
+function textNote(text: unknown): string {
+  return typeof text === 'string' && text !== '' ? `<div class="note">${esc(text)}</div>` : '';
+}
+
 // ---------------------------------------------------------------------------
 // Audience (count_leads / count_companies)
 // ---------------------------------------------------------------------------
@@ -174,17 +179,13 @@ export function audienceView(toolName: string | undefined, args: any, data: any,
     facts.push(fact(`First 25 ${noun}`, usd(est.search_cost_for['25_rows'], fmt)));
   if (!companies && est.email_usd_per_valid_email != null)
     facts.push(fact('Work email', `${usd(est.email_usd_per_valid_email, fmt)} / valid`));
-  if (!companies && est.phone_usd_per_found_phone != null)
-    facts.push(fact('Phone', `${usd(est.phone_usd_per_found_phone, fmt)} / found`));
 
   const zero = count === 0;
   const body = zero
-    ? `<div class="hero">0</div><div class="hero-label">${esc(noun)} match these filters</div>${
-        data.advice ? `<div class="note">${esc(data.advice)}</div>` : ''
-      }`
+    ? `<div class="hero">0</div><div class="hero-label">${esc(noun)} match these filters</div>${textNote(data.advice)}`
     : `<div class="hero">${esc(num(count, fmt))}</div><div class="hero-label">${esc(noun)} match in the ${esc(
         modeLabel(data.mode) || 'index',
-      )}</div>`;
+      )}</div>${textNote(data.advice)}`;
 
   const action = zero
     ? ''
@@ -270,7 +271,7 @@ export function leadsView(args: any, data: any, ui: LeadsUi, fmt: Fmt = {}): str
       ? `<button class="icon" data-action="fullscreen" aria-label="Open as a table">${EXPAND}</button>`
       : '';
   if (leads.length === 0) {
-    return `${header('Leads', sub, costBadge(data, fmt))}<div class="note">No leads came back for these filters.</div>${chipsHtml(args)}`;
+    return `${header('Leads', sub, costBadge(data, fmt))}${textNote(data.note ?? 'No leads came back for these filters.')}${chipsHtml(args)}`;
   }
   if (ui.fullscreen || ui.expanded) return leadsTable(leads, data, sub, ui, fmt);
 
@@ -294,7 +295,7 @@ export function leadsView(args: any, data: any, ui: LeadsUi, fmt: Fmt = {}): str
       ? `<button class="primary" data-action="fullscreen">Open all ${num(leads.length, fmt)} as a table</button>`
       : ''
   }<button data-action="ask-emails">Find work emails</button></div>`;
-  return `${header('Leads', sub, `${costBadge(data, fmt)}${expand}`)}<div class="rows">${rows}</div>${more}${testNote(data)}${actions}`;
+  return `${header('Leads', sub, `${costBadge(data, fmt)}${expand}`)}<div class="rows">${rows}</div>${more}${textNote(data.note)}${testNote(data)}${actions}`;
 }
 
 function emailCell(state: EmailState[string] | undefined): string {
@@ -348,7 +349,7 @@ function leadsTable(leads: LeadRow[], data: any, sub: string, ui: LeadsUi, fmt: 
     ui.filter,
   )}" aria-label="Filter leads"></div><div class="table-wrap"><table><thead><tr><th class="check"><input type="checkbox" data-action="toggle-all" ${
     allSelected ? 'checked' : ''
-  } aria-label="Select all shown"></th><th>Name</th><th>Title</th><th>Company</th><th class="col-opt">Industry</th><th class="col-opt">Location</th><th>Work email</th></tr></thead><tbody>${body}</tbody></table></div>${testNote(
+  } aria-label="Select all shown"></th><th>Name</th><th>Title</th><th>Company</th><th class="col-opt">Industry</th><th class="col-opt">Location</th><th>Work email</th></tr></thead><tbody>${body}</tbody></table></div>${textNote(data.note)}${testNote(
     data,
   )}<div class="bar"><div class="status" role="status">${esc(status)}</div>${barButtons}</div>`;
 }
@@ -401,7 +402,7 @@ export function companiesView(
     modeLabel(data.mode) || 'Generect'
   }`;
   if (companies.length === 0) {
-    return `${header('Companies', sub, costBadge(data, fmt))}<div class="note">No companies came back for these filters.</div>${chipsHtml(args)}`;
+    return `${header('Companies', sub, costBadge(data, fmt))}${textNote(data.note ?? 'No companies came back for these filters.')}${chipsHtml(args)}`;
   }
   const size = (c: any) =>
     c.headcount_range ?? (c.headcount_exact != null ? `${num(c.headcount_exact, fmt)} people` : '');
@@ -414,7 +415,7 @@ export function companiesView(
           )}</td><td>${esc(c.domain ?? '')}</td></tr>`,
       )
       .join('');
-    return `${header('Companies', sub, costBadge(data, fmt))}<div class="table-wrap"><table><thead><tr><th>Name</th><th>Industry</th><th>Size</th><th>HQ</th><th>Domain</th></tr></thead><tbody>${body}</tbody></table></div>${testNote(
+    return `${header('Companies', sub, costBadge(data, fmt))}<div class="table-wrap"><table><thead><tr><th>Name</th><th>Industry</th><th>Size</th><th>HQ</th><th>Domain</th></tr></thead><tbody>${body}</tbody></table></div>${textNote(data.note)}${testNote(
       data,
     )}<div class="bar"><div class="status">${esc(num(companies.length, fmt))} companies</div>${peopleButton}</div>`;
   }
@@ -436,7 +437,7 @@ export function companiesView(
   const expand = ui.canFullscreen
     ? `<button class="icon" data-action="fullscreen" aria-label="Open as a table">${EXPAND}</button>`
     : '';
-  return `${header('Companies', sub, `${costBadge(data, fmt)}${expand}`)}<div class="rows">${rows}</div>${more}${testNote(
+  return `${header('Companies', sub, `${costBadge(data, fmt)}${expand}`)}<div class="rows">${rows}</div>${more}${textNote(data.note)}${testNote(
     data,
   )}<div class="actions">${peopleButton}${
     ui.canFullscreen ? `<button data-action="fullscreen">Open as a table</button>` : ''
@@ -560,9 +561,7 @@ function companyProfile(c: any, data: any, fmt: Fmt): string {
     data.people_data === false
       ? ''
       : `<button class="primary" data-action="people-at-company" data-name="${esc(name ?? '')}">Find decision makers</button>`
-  }${
-    url ? `<button data-action="open-link" data-url="${esc(url)}">Website</button>` : ''
-  }</div>`;
+  }${url ? `<button data-action="open-link" data-url="${esc(url)}">Website</button>` : ''}</div>`;
 }
 
 // ---------------------------------------------------------------------------
@@ -574,23 +573,31 @@ export function balanceView(data: any, fmt: Fmt = {}): string {
   const p = data.your_prices_usd ?? {};
   const prices = [
     ['Thin search row', p.search_thin],
-    ['Full row', p.search_database],
+    [data.plan_credits?.credits_left != null ? 'Company record' : 'Full row', p.search_database],
     ['Work email', p.email_find],
-    ['Phone', p.phone_find],
   ]
     .filter(([, v]) => v != null)
     .map(([k, v]) => fact(String(k), Number(v) === 0 ? 'Free' : usd(v, fmt)))
     .join('');
-  // The hero is the wallet; grants sit beside it, never added in (PRO-1749).
-  const split =
-    Number(data.grants_usd) > 0
-      ? `<div class="facts">${fact('Bonus and plan credit', usd(data.grants_usd, fmt))}</div>`
-      : '';
+  // The hero is the wallet; grants sit beside it, never added in (PRO-1749). On a plan of the
+  // company search it is the credits, and the money for records and emails sits beside (PVP-137).
+  const plan = data.plan_credits;
+  const [hero, label, split] =
+    plan?.credits_left != null
+      ? [
+          num(plan.credits_left, fmt),
+          // Credits of a coupon come on top of the month's, so there can be more left than a month has.
+          `${plan.credits_left > plan.credits_per_month ? '' : `of ${num(plan.credits_per_month, fmt)} `}credits left on ${plan.plan ?? 'the plan'}`,
+          fact('For records and emails', usd(data.balance_usd, fmt)),
+        ]
+      : [
+          usd(data.balance_usd, fmt),
+          data.used_this_month_usd != null ? `${usd(data.used_this_month_usd, fmt)} used this month` : 'available',
+          Number(data.grants_usd) > 0 ? fact('Bonus and plan credit', usd(data.grants_usd, fmt)) : '',
+        ];
   return `${header('Balance', data.email ? String(data.email) : '', costBadge(data, fmt))}<div class="hero">${esc(
-    usd(data.balance_usd, fmt),
-  )}</div><div class="hero-label">${
-    data.used_this_month_usd != null ? `${esc(usd(data.used_this_month_usd, fmt))} used this month` : 'available'
-  }</div>${split}${
+    hero,
+  )}</div><div class="hero-label">${esc(label)}</div>${split ? `<div class="facts">${split}</div>` : ''}${
     prices
       ? `<div class="section-title">${
           /^account (tier|prices)/.test(String(data.prices_source ?? '')) || data.prices_source == null

@@ -6,7 +6,7 @@
 
 <p align="center">
   Company data, work emails and email verification for AI agents.<br>
-  Counting companies and thin company rows are free. You pay per result, with no subscription.
+  Counting companies and short company rows are free. The rest is paid only when something is found.
 </p>
 
 <p align="center">
@@ -23,17 +23,15 @@
 
 ## What it does
 
-Generect is a B2B company data and work email platform (web app, API and MCP server) with pay-as-you-go pricing: you pay per result (such as a valid email found or a company record found), and no subscription or annual contract is required.
+Generect is a B2B company data and work email platform (web app, API and MCP server). The search by description runs on the credits of a [plan](https://generect.com/pricing), and the Free plan has 1,250 of them a month. Company records, work emails and email checks are paid per result from a separate balance in US dollars.
 
-This server gives Claude, ChatGPT, Grok Build (formerly Cursor) or your own agent access to Generect: search and count companies by industry, size, location and type, enrich a company from its domain or name, find a person's work email from their first name, last name and company domain, and verify email addresses.
+This server gives Claude, ChatGPT, Grok Build (formerly Cursor) or your own agent access to Generect: find companies from a description in plain words, each one checked on its own website, search and count companies by industry, size, location and type, enrich a company from its domain or name, find a person's work email from their first name, last name and company domain, and verify email addresses.
 
 - **Free to explore.** Counting companies is free, and so is a company search with thin rows (name, industry, size, HQ), up to a daily row quota per account.
 - **Pay for what you keep.** Emails are billed only when a valid one is found, company records per record found, verification per address checked.
-- **No surprise bills.** Every tool says up front whether it costs money, every response carries a `cost` block with the amount actually charged, and calls above a spend ceiling need an explicit confirmation. Tools that can charge are not marked read-only, so Claude and other hosts ask before running them (choose "Always allow" for the ones you trust); counting, balance and health run without asking.
+- **You see what it costs.** Every tool says whether it costs money, and every response carries a `cost` block with the amount actually charged. Tools that can charge are not marked read-only, so Claude and other hosts ask before running them (choose "Always allow" for the ones you trust); counting, balance and health run without asking.
 - **Safe to try.** A test key returns realistic fictional data at real speed and charges nothing.
 - **Interactive in the chat.** In Claude, ChatGPT and other hosts that support MCP Apps, results come back as cards you can act on: a market size card with prices, company cards and tables, the emails found, your balance.
-
-Accounts with people data access also have people search, people profiles and phone numbers: see [Tools for accounts with people data access](#tools-for-accounts-with-people-data-access). Every other account gets a tool list without them.
 
 ## Connect
 
@@ -127,8 +125,7 @@ Hosts that support the [MCP Apps](https://modelcontextprotocol.io/extensions/app
 | `search_companies` | Company cards and a table |
 | `enrich_company` | A company card with its website |
 | `generate_email` | Which emails were found and what it cost |
-| `get_balance` | Balance, this month's spend and your per-operation prices |
-| `count_leads`, `search_leads`, `preview_leads`, `enrich_lead`, `get_lead_by_url` | For accounts with people data access: the audience size, a people table with a find-email step (you confirm the maximum before anything is spent), a profile card; the company views then also offer a people search at those companies |
+| `get_balance` | Plan credits, balance and your price for each operation |
 
 The views follow the host's theme (light and dark), fonts and layout, and work on phones. Results from a test key are labelled as fictional.
 
@@ -140,7 +137,7 @@ The views follow the host's theme (light and dark), fonts and layout, and work o
 |------|--------------|
 | `count_companies` | How many companies match an ICP (industry, size, location, type), and what the next step costs at your rates. |
 | `search_companies` | Companies matching an ICP. Free with the default thin rows (database mode, daily quota). |
-| `get_balance` | Balance, your real per-operation prices, and optionally spend by operation or by token. |
+| `get_balance` | Plan credits, balance, your price for each operation, and optionally spend by operation or by token. |
 | `get_bulk_job` | Poll a bulk job (the work was billed at submit time); waits up to `wait_seconds` (default 20) while it runs. |
 | `list_webhooks`, `create_webhook`, `update_webhook`, `delete_webhook`, `test_webhook` | Manage the webhook endpoints that receive bulk-job completion events. |
 | `health` | Liveness and credential check against a free endpoint. Safe for monitors. |
@@ -149,6 +146,7 @@ The views follow the host's theme (light and dark), fonts and layout, and work o
 
 | Tool | Billed |
 |------|--------|
+| `ai_company_search` | per company that matches, in the [credits of your plan](https://generect.com/pricing); a company that does not match, or whose website does not say, is free |
 | `search_companies` with `detail: "full"`, in realtime mode and once the free quota is used up | per returned row |
 | `enrich_company` | per record found: domain, website, industry, headcount, HQ |
 | `generate_email` | per valid email found; takes a first name, a last name and the company domain |
@@ -165,38 +163,23 @@ count_companies (free)  →  search_companies, thin rows (free)  →  enrich_com
                                                                 →  validate_email for addresses you already have (per address)
 ```
 
-### Tools for accounts with people data access
-
-Some accounts have people data access. They see eight more tools, and two of the tools above take more:
-
-| Tool | What it does | Billed |
-|------|--------------|--------|
-| `count_leads` | How many people match an ICP | free |
-| `search_leads` | People matching an ICP; thin rows are free up to the daily quota | per full row |
-| `preview_leads` | A sample of the people behind a count (`count_only: true` is free) | per returned row |
-| `enrich_lead`, `get_lead_by_url` | One person's profile, by Generect id, LinkedIn URL or email | per record found |
-| `normalize_profile_url` | Converts a Sales Navigator link or an internal LinkedIn ID link (`/in/ACwAA…`) into the standard profile URL; `resolve_profile`, its name before 0.15.0, still works as an alias | per converted URL |
-| `find_phone` | A phone number for one person, the most expensive operation | per phone found |
-
-On these accounts `generate_email` also takes a `lead_id` or a LinkedIn URL, and `start_bulk_job` also runs `phone_find` and `enrich_leads`.
-
 ### Which tools an account sees
 
-The server asks the Generect API once per key which data the account has (`GET /api/auth/users/me/`, free, cached for 5 minutes) and lists the tools that fit it. An account without people data sees 14 tools: everything in the Free and Billable tables above. For it, `generate_email` takes a first name, a last name and the company domain, and `start_bulk_job` and the webhooks cover email and company jobs.
+The server asks the Generect API once per key what the account has access to (`GET /api/auth/users/me/`, free, cached for 5 minutes) and lists the tools that fit it. An account without people data access, which is every new account, sees the company, email and account tools only, without the realtime mode described below.
 
-- A people call that still reaches the server (from a client that cached an older list) is refused by the API with HTTP 403 `leads_off` before anything is looked up or charged. The tool result carries the API's message and what the account can do instead.
-- When the API cannot be asked (a timeout, an error), the server lists every tool. The API still refuses people calls on its own.
+- A call the account has no access to is refused by the API with HTTP 403 before anything is looked up or charged. The tool result carries the API's message and what the account can do instead.
+- When the API cannot be asked (a timeout, an error), the server does not shorten the list. The API still refuses such calls on its own.
 - Hosts cache a tool list, often for the whole conversation. After an account's access changes, a new conversation (or the host's "refresh tools" action) shows the new list.
 
 ### Thin and full rows
 
-`search_companies` (and `search_leads`) take `detail`:
+`search_companies` takes `detail`:
 
-- left out (default): thin rows while the free tier is available. Once it is not (quota spent, a custom-contract account), the search continues with full rows billed per row and says so in `thin_unavailable`.
+- left out (default): thin rows while the free tier is available. Once it is not (quota spent, a custom-contract account), an account with people data access continues with full rows billed per row, and the answer says so in `thin_unavailable`. For every other account the search stops there and charges nothing.
 - `"thin"`: free rows only. Never billed and never escalated to realtime; a spent quota returns a 429.
 - `"full"`: the whole record, billed per row.
 
-Thin company rows carry id, name, industry, headcount range, HQ city and country, company type and founding year, but no domain: `enrich_company` returns it with the full record. For accounts with people data access, thin lead rows carry id, name, job title, seniority, location and company; `generate_email` takes the lead id directly, and `enrich_lead` returns the full record.
+Thin company rows carry id, name, industry, headcount range, HQ city and country, company type and founding year, but no domain: `enrich_company` returns it with the full record.
 
 ### Database and realtime
 
@@ -208,14 +191,12 @@ Search and enrich run against the Generect database (sub-second, free counts) or
 
 ### Filter vocabularies
 
-`company_industries` and `seniorities` accept unknown values silently and return zero results, which reads like "this audience does not exist". The server therefore checks values before sending anything: unknown industries, headcount buckets and company types are refused locally with the closest valid names, and mis-cased values are corrected. `allow_unlisted_values: true` overrides the check.
+`company_industries` accepts unknown values silently and returns zero results, which reads like "there are no such companies". The server therefore checks values before sending anything: unknown industries, headcount buckets and company types are refused locally with the closest valid names, and mis-cased values are corrected. `allow_unlisted_values: true` overrides the check.
 
 The full vocabularies are exposed as resources:
 
 ```
 generect://vocabulary/industries
-generect://vocabulary/seniorities
-generect://vocabulary/functions         (realtime only)
 generect://vocabulary/company-types
 generect://vocabulary/headcounts
 generect://vocabulary/follower-ranges   (realtime only)
@@ -225,7 +206,7 @@ generect://account/balance              balance and month-to-date usage
 
 ### Prompts
 
-Workflow prompts appear as slash commands in clients that support them. `spend_report` is there for every account; `size_an_audience`, `build_prospect_list` and `enrich_my_list` run on the people tools, so only accounts with people data access see them. Each one starts from the free step.
+Workflow prompts appear as slash commands in clients that support them. `spend_report` shows what the account spent and on what.
 
 ### Spend ceiling
 
@@ -240,6 +221,15 @@ npx skills add generect/generect_mcp --skill generect-lead-workflows
 ```
 
 See [skills/README.md](skills/README.md).
+
+## Where contact data comes from, and how to be removed
+
+- **What the tools above return about a person.** A work email, and whether it is deliverable. You name the person: a first name, a last name and a company domain, or an address to check.
+- **Sources.** The name and the domain come from your request. The email is the result of our search and verification for that input, which may use publicly available professional sources (such as company websites), licensed third-party data providers and technical checks of the company's email domain.
+- **Legal basis.** Legitimate interest, Art. 6(1)(f) GDPR, limited to business data in a professional context.
+- **How to be removed.** Write to [privacy@generect.com](mailto:privacy@generect.com) with the subject "Remove my data". We delete the data within 30 days and add the contact to a suppression list, so it is not collected again.
+
+The full notice is in the [privacy policy](https://generect.com/privacy), in "Data we process about business contacts".
 
 ## More
 

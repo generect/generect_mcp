@@ -97,13 +97,12 @@ test('audience: count, chips, real prices, and one action that goes back to chat
       results_count: 1284,
       mode: 'database',
       cost: { amount_charged_usd: 0 },
-      next_step_estimate: { thin_search: 'free', email_usd_per_valid_email: 0.02, phone_usd_per_found_phone: 0.4 },
+      next_step_estimate: { thin_search: 'free', email_usd_per_valid_email: 0.02 },
     },
   );
   assert.match(html, />1,284</);
   for (const chip of ['CTO', 'Berlin', 'Fintech']) assert.match(html, new RegExp(`class="chip">${chip}<`));
   assert.match(html, /\$0\.020 \/ valid/);
-  assert.match(html, /\$0\.40 \/ found/);
   assert.match(html, /data-action="show-results"/);
 });
 
@@ -284,6 +283,24 @@ test('helpers', () => {
   ]);
 });
 
+test('balance on a plan of the company search: credits first, the money beside (PVP-137)', () => {
+  const html = balanceView({
+    balance_usd: 9.91,
+    used_this_month_usd: 0,
+    plan_credits: { plan: 'Free', credits_left: 1210, credits_per_month: 1250, credits_per_matching_company: 10 },
+    your_prices_usd: { search_database: 0.02, email_find: 0.02 },
+  });
+  assert.match(html, /<div class="hero">1,210<\/div>/);
+  assert.match(html, /of 1,250 credits left on Free/);
+  assert.match(html, /For records and emails/);
+  assert.match(html, /\$9\.91/);
+  assert.match(html, /Company record/);
+  assert.doesNotMatch(html, /Phone|Bonus|used this month/);
+  // with a coupon there is more than a month has
+  const more = balanceView({ balance_usd: 1, plan_credits: { plan: 'Free', credits_left: 6250, credits_per_month: 1250 } });
+  assert.match(more, /6,250<\/div><div class="hero-label">credits left on Free/);
+});
+
 test('balance shows grants beside the wallet, not added in (PRO-1749)', () => {
   const html = balanceView({ balance_usd: 0.25, grants_usd: 5 });
   assert.match(html, /\$0\.25/);
@@ -381,4 +398,35 @@ test('companies: no "Find decision makers" for an account without people data (P
   const covered = profileView('enrich_company', { ...company, people_data: false }, {});
   assert.doesNotMatch(covered, /people-at-company|decision makers/i);
   assert.match(covered, /data-action="open-link"/, 'the website button stays');
+});
+
+// PRO-2340: the tools say why a list is short or empty in `advice` (a count) and `note` (rows), and the card shows it.
+test('a reason beside a count or a list is on the card, escaped', () => {
+  const reason = `Exampletown metroplex is a region. ${EVIL}`;
+  const lead = { id: '1', full_name: 'Ada Example' };
+  const company = { name: 'Example Works' };
+  const card = { fullscreen: false, canFullscreen: true };
+  const pages = [
+    audienceView('count_leads', {}, { results_count: 0, mode: 'database', advice: reason }),
+    audienceView('count_companies', {}, { results_count: 5, mode: 'database', advice: reason }),
+    leadsView({}, { leads: [], results_count: 0, note: reason }, ui()),
+    leadsView({}, { leads: [lead], results_count: 1, note: reason }, ui()),
+    leadsView({}, { leads: [lead], results_count: 1, note: reason }, ui({ fullscreen: true })),
+    companiesView({}, { companies: [], note: reason }, card),
+    companiesView({}, { companies: [company], note: reason }, card),
+    companiesView({}, { companies: [company], note: reason }, { ...card, fullscreen: true }),
+  ];
+  for (const html of pages) {
+    assert.ok(html.includes(`<div class="note">${esc(reason)}</div>`), html);
+    assert.ok(!html.includes('<img'));
+  }
+});
+
+test('without a reason the cards read as before', () => {
+  const card = { fullscreen: false, canFullscreen: true };
+  assert.ok(!audienceView('count_leads', {}, { results_count: 5, mode: 'database' }).includes('class="note"'));
+  assert.ok(leadsView({}, { leads: [] }, ui()).includes('No leads came back for these filters.'));
+  assert.ok(!leadsView({}, { leads: [{ id: '1', full_name: 'Ada Example' }] }, ui()).includes('class="note"'));
+  assert.ok(companiesView({}, { companies: [] }, card).includes('No companies came back for these filters.'));
+  assert.ok(!companiesView({}, { companies: [{ name: 'Example Works' }] }, card).includes('class="note"'));
 });

@@ -24,7 +24,6 @@ export const PEOPLE_TOOLS: ReadonlySet<string> = new Set([
   'get_lead_by_url',
   'normalize_profile_url',
   'resolve_profile',
-  'find_phone',
 ]);
 
 /** Prompts whose procedure runs on the people tools above. Not listed to the same accounts. */

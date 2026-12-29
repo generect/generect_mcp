@@ -13,8 +13,8 @@
 //     same with analytics on or off. The Claude and ChatGPT directories check that
 //     each parameter is needed by the tool itself, and Anthropic's policy forbids
 //     collecting conversation data "even for logging purposes".
-//   - It never sends tool results (`captureResponses: false`): they hold the names,
-//     emails and phones of the people a customer looks up.
+//   - It never sends tool results (`captureResponses: false`): they hold the names
+//     and emails of the people a customer looks up.
 //   - Tool arguments leave only through the per-tool allow-list below: search
 //     filters such as job titles, industries and locations. Names, emails, profile
 //     and Sales Navigator links, lead ids, company names and domains, webhook URLs
@@ -127,7 +127,6 @@ export const PARAMS_KEPT: Readonly<Record<string, readonly string[]>> = {
   get_lead_by_url: ['comments', 'posts', 'people_also_viewed', 'inexact_company', 'mode', 'compact', 'timeout_ms'],
   generate_email: ['timeout_ms'],
   validate_email: ['timeout_ms'],
-  find_phone: ['timeout_ms'],
   list_webhooks: ['timeout_ms'],
   create_webhook: ['events', 'timeout_ms'],
   update_webhook: ['events', 'timeout_ms'],
@@ -211,7 +210,6 @@ const TOOL_JOB: Readonly<Record<string, string>> = {
   resolve_profile: 'normalize profile links',
   generate_email: "find a person's work email",
   validate_email: 'check that emails are deliverable',
-  find_phone: "find a person's phone number",
   start_bulk_job: 'start a bulk job',
   get_bulk_job: 'check a bulk job',
   get_balance: 'check balance and prices',

@@ -103,8 +103,8 @@ test('analytics: inferred intent names the job and the audience, never a person'
     'pull people for an audience; job titles: CTO, VP Engineering; industries: Software; locations: Germany',
   );
   assert.equal(
-    inferIntent('find_phone', { first_name: 'Zoltan', last_name: 'Quaxley' }),
-    "find a person's phone number",
+    inferIntent('generate_email', { first_name: 'Zoltan', last_name: 'Quaxley' }),
+    "find a person's work email",
   );
   assert.equal(inferIntent('unknown_tool', {}), null);
 });
@@ -152,7 +152,7 @@ test('analytics: the last filter drops results, foreign error text and $exceptio
   assert.equal('$mcp_response' in search.properties!, false);
 
   const exception = (tool: string) => ({ event: '$exception', distinct_id: 'x', properties: { $mcp_tool_name: tool } });
-  assert.equal(privacyFilter(exception('find_phone')), null);
+  assert.equal(privacyFilter(exception('generate_email')), null);
   assert.equal(privacyFilter(exception('count_leads')), null);
 
   const internal = privacyFilter({ event: '$mcp_tool_call', distinct_id: 'dev@generect.com', properties: {} })!;
