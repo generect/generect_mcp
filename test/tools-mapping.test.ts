@@ -2443,7 +2443,7 @@ test('a 403 leads_off on any people tool becomes plain words and a next step, no
     assert.equal(r.code, 'leads_off', tool);
     assert.equal(r.reason, 'leads_off', tool);
     assert.equal(r.message, message, tool);
-    assert.match(r.next_step, /search_companies/, tool);
+    assert.match(r.next_step, /search companies and count them/, tool);
     assert.match(r.next_step, /generate_email from first_name, last_name and the company domain/, tool);
     assert.equal(r.cost.amount_charged_usd, 0, tool);
     // Google Connected Apps reads only the text: the same JSON must be there.

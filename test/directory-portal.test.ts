@@ -9,6 +9,7 @@ import { TOOL_META, TOOL_ORDER } from '../src/tool-meta.ts';
 import { DESCRIPTION_SEARCH_PATH, PEOPLE_TOOLS, resetAccountAccessCache } from '../src/access.ts';
 import { LEADS_OFF_TEXTS } from '../src/leads-off-texts.ts';
 import { LISTED_TOOLS } from './helpers.ts';
+import { REPLACED_BY_AI_SEARCH } from '../src/access.ts';
 
 // What the Claude directory portal (claude.ai/directory/manage, step "Tools")
 // reads from the live tools/list, checked on the same output. On 09.11.2026 it
@@ -85,7 +86,7 @@ for (const [era, mode, view] of [
       all: LISTED_TOOLS.length,
       leads_off: LISTED_TOOLS.length - PEOPLE_TOOLS.size,
       chosen: TOOL_ORDER.length,
-      new_account: TOOL_ORDER.length - PEOPLE_TOOLS.size,
+      new_account: TOOL_ORDER.length - PEOPLE_TOOLS.size - REPLACED_BY_AI_SEARCH.size,
     };
     assert.equal(tools.length, expected[view]);
     for (const t of tools) {

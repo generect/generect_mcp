@@ -40,10 +40,16 @@ Since 0.16.0 (PRO-2526) the tool and prompt lists depend on the account. An acco
 Since 0.17.0 (PVP-137) the same accounts also read their own texts. A model answers "what can you do?" from the tool list, and that answer is the first thing a person sees after connecting, so it has to describe the product they have:
 
 - **Texts** are in `src/leads-off-texts.ts`: what a tool does, then what it costs. A new parameter on a shared tool needs a look there; the full list keeps its own texts in `src/tools.ts`.
-- **Order.** `ai_company_search`, when the account has it, is first.
+- **One company search (0.18.0, PVP-96).** An account that has `ai_company_search` does not see `search_companies` (`REPLACED_BY_AI_SEARCH` in `src/access.ts`): with both listed, a model took the industry filter for requests like "logistics companies in Spain". A cached list still works, the tool answers as before. When the API cannot say whether the search in words is open, the filters stay listed. The search in words has no `technologies` filter, no list of LinkedIn pages and 25 companies a call instead of 100; `enrich_company` returns the whole record.
 - **Not listed:** the live mode (`mode`) with the filters that only work there ("Realtime only" in their description), `confirm_spend_usd` (no price of these accounts reaches the ceiling in one call), retired parameters and second names of a parameter, and the vocabularies about people. All of them still work when sent.
 - **Free rows stay free.** `search_companies` without `detail` never goes on with billed rows once the free ones of the day are used up; it says so and stops.
 - **Money** (`src/account-money.ts`, used by `get_balance`, `health` and the account resources): one balance (the sign-up bonus pays for every operation these accounts have, so it is not shown apart from an empty wallet), the plan's credits when the API sends them, and prices only of the four operations the account has.
+
+**Accounts with people data** keep every tool with its text. `ai_company_search`, open to all of them since `pvp-119` (24.12.2026), stands before the other company tools and after `count_leads` (`TOOL_ORDER`): first in the list it also took requests for people, and after `search_companies` it lost requests for companies.
+
+**Which tool a model takes** is measured, not guessed (29.12.2026, 20 requests in English and Ukrainian that name no tool, then 20 more the texts were not written against; Claude Haiku and Sonnet, an OpenAI model): see the pull request of PVP-96. Measure again after a change to the description of `ai_company_search`, `search_companies` or `count_companies`.
+
+**Prompts.** `find_companies` and `find_my_customers` (`AI_SEARCH_PROMPTS`) are listed to the accounts that have `ai_company_search`, the three about people to the accounts with people data.
 
 **Retired tools** (`RETIRED_TOOLS` in `src/account-view.ts`) are not registered for anybody. A client that still has one in its cached list gets a plain sentence instead of a protocol error. `find_phone` went in 0.17.0, with the `phone_find` bulk job and the `phone.find.bulk.completed` event.
 

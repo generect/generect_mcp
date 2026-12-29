@@ -1,5 +1,11 @@
 import type { McpServer } from '@modelcontextprotocol/server';
-import { CHOSEN_ACCOUNT_TOOLS, PEOPLE_PROMPTS, PEOPLE_TOOLS } from './access.js';
+import {
+  AI_SEARCH_PROMPTS,
+  CHOSEN_ACCOUNT_TOOLS,
+  PEOPLE_PROMPTS,
+  PEOPLE_TOOLS,
+  REPLACED_BY_AI_SEARCH,
+} from './access.js';
 import { LEADS_OFF_FILTER_TEXTS, LEADS_OFF_TEXTS } from './leads-off-texts.js';
 import { PEOPLE_VOCABULARIES, vocabularyUri } from './resources.js';
 
@@ -69,12 +75,13 @@ function narrowTool(listed: any): any {
 /**
  * The tools/list result for an account the API marks `leads_off`. Pure: the list it
  * was given is left as it was. The search by description, what the account has the
- * plan for, comes first.
+ * plan for, takes the place of the search by filters.
  */
 export function narrowToolsForLeadsOff(tools: any[]): any[] {
-  const narrowed = tools.filter(tool => !PEOPLE_TOOLS.has(tool?.name)).map(narrowTool);
-  const isMain = (tool: any) => CHOSEN_ACCOUNT_TOOLS.has(tool.name);
-  return [...narrowed.filter(isMain), ...narrowed.filter(tool => !isMain(tool))];
+  const hasAiSearch = tools.some(tool => CHOSEN_ACCOUNT_TOOLS.has(tool?.name));
+  return tools
+    .filter(tool => !PEOPLE_TOOLS.has(tool?.name) && !(hasAiSearch && REPLACED_BY_AI_SEARCH.has(tool?.name)))
+    .map(narrowTool);
 }
 
 /** The prompts/list result for the same accounts. */
@@ -91,8 +98,8 @@ export function narrowResourcesForLeadsOff(resources: any[]): any[] {
 /**
  * Wraps the SDK's own list handlers: the SDK builds the full list as always, and an
  * account `leadsOffFor(ctx)` answers true for gets the narrowed one. null (unknown)
- * and false keep the full list. The tools for chosen accounts are the other way
- * round: listed only when `hasDescriptionSearch(ctx)` is true (PVP-20). A call of a
+ * and false keep the full list. The search by description and its prompts are the other
+ * way round: listed only when `hasDescriptionSearch(ctx)` is true (PVP-20). A call of a
  * retired tool is answered here, for every account. A server double without the SDK
  * internals (tests) is left alone.
  */
@@ -123,7 +130,14 @@ export function installAccountView(
     if (leadsOff === true) tools = narrowToolsForLeadsOff(tools);
     return { ...listed, tools };
   });
-  narrow('prompts/list', 'prompts', narrowPromptsForLeadsOff);
+  wrap('prompts/list', async (inner, ctx) => {
+    const listed = await inner();
+    const [leadsOff, chosen] = await Promise.all([leadsOffFor(ctx), hasDescriptionSearch(ctx)]);
+    let prompts: any[] = listed?.prompts ?? [];
+    if (chosen !== true) prompts = prompts.filter(prompt => !AI_SEARCH_PROMPTS.has(prompt?.name));
+    if (leadsOff === true) prompts = narrowPromptsForLeadsOff(prompts);
+    return { ...listed, prompts };
+  });
   narrow('resources/list', 'resources', narrowResourcesForLeadsOff);
 
   wrap('tools/call', async (inner, _ctx, request) => {

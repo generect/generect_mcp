@@ -33,6 +33,16 @@ export const PEOPLE_PROMPTS: ReadonlySet<string> = new Set([
   'enrich_my_list',
 ]);
 
+/**
+ * Not listed to an account of the new product (no people data) that has ai_company_search (PVP-96): asked for
+ * "logistics companies in Spain", a model took the filters in four requests of ten, and the person got rows without
+ * a website or a reason. An account with people data keeps the tool: its people have work built on it.
+ */
+export const REPLACED_BY_AI_SEARCH: ReadonlySet<string> = new Set(['search_companies']);
+
+/** Prompts whose procedure runs on ai_company_search. Listed to the accounts that have it. */
+export const AI_SEARCH_PROMPTS: ReadonlySet<string> = new Set(['find_companies', 'find_my_customers']);
+
 /** The API's own words for a covered account (api_parser legal/leads_off.py MESSAGE). */
 export const LEADS_OFF_MESSAGE =
   'People data is not available on this account. You can search and enrich companies, and find or verify a work email from a first name, a last name and a company domain.';

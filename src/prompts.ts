@@ -6,9 +6,10 @@ import { z } from 'zod';
 // ---------------------------------------------------------------------------
 // Tools give a model the ability to call Generect; these give it the procedure.
 // They surface in clients as slash commands, which is where a user who has just
-// connected the server actually starts. Every one of them opens with the free
+// connected the server actually starts. The ones about people open with the free
 // step, because the expensive mistake is always the same: paying per row to
-// discover that an ICP was wrong.
+// discover that an ICP was wrong. The ones about companies hand the request over in
+// the person's own words: turned into an industry filter, it loses what was asked (PVP-96).
 
 function userText(text: string) {
   return { messages: [{ role: 'user' as const, content: { type: 'text' as const, text } }] };
@@ -20,6 +21,65 @@ export function registerPrompts(server: McpServer): void {
   // SDK v2 takes Standard Schema objects and deprecates raw shapes: wrap once here.
   const register = (name: string, config: any, cb: any) =>
     registerPrompt(name, { ...config, argsSchema: z.object(config.argsSchema ?? {}) }, cb);
+
+  register(
+    'find_companies',
+    {
+      title: 'Find companies by what they do',
+      description: 'Say in plain words which companies you want, and get those whose own website shows that they fit.',
+      argsSchema: {
+        who: z
+          .string()
+          .describe(
+            'The companies in plain words, in any language, e.g. "coffee roasters in Texas that sell to offices".',
+          ),
+        count: z.string().optional().describe('How many companies are wanted, e.g. "20". Default 10.'),
+      },
+    },
+    ({ who, count }: { who: string; count?: string }) => {
+      const wanted = count?.trim() || '10';
+      return userText(
+        [
+          `Find ${wanted} companies: ${who}`,
+          '',
+          'Do it in this order:',
+          '1. Call ai_company_search with this request as the query, in the same words. Do not turn it into industry or size filters yourself: `filters` in the answer shows how it was read. If something was read wrong, call again with those filters corrected.',
+          '2. Keep the companies with the verdict "match". For each one give the name, the website, what it does in one line, and the sentence of its website that shows it.',
+          `3. If fewer than ${wanted} match, call again with next_page_args. Stop at ${wanted} matches, when there is no next page, or when two pages in a row bring no match.`,
+          '4. List the "unsure" ones apart and say what is not clear about each. Leave out the rest.',
+          '5. Finish with what it cost, added up from `cost` of every answer.',
+        ].join('\n'),
+      );
+    },
+  );
+
+  register(
+    'find_my_customers',
+    {
+      title: 'Find companies that could buy from me',
+      description: 'Say what you sell and where, and get companies that are likely to need it, each with the reason.',
+      argsSchema: {
+        product: z
+          .string()
+          .describe('What you sell and to whom, or your website, e.g. "accounting software for dentists".'),
+        where: z.string().optional().describe('Countries or cities, e.g. "Germany and Austria".'),
+      },
+    },
+    ({ product, where }: { product: string; where?: string }) =>
+      userText(
+        [
+          `Find companies that could buy this from me: ${product}`,
+          ...(where?.trim() ? [`Where: ${where.trim()}`] : []),
+          '',
+          'Do it in this order:',
+          '1. Say in one sentence which companies need this and why. If you cannot tell from what I wrote, ask me one question first.',
+          '2. Call ai_company_search with a query that describes those companies, not my product: what they do, how big they are if it matters, and where.',
+          '3. Show the ones with the verdict "match": the name, the website, and the sentence of its website that makes it a likely customer.',
+          '4. If most of them do not fit, change the description rather than going through more pages, and say what you changed.',
+          '5. Finish with what it cost, added up from `cost` of every answer.',
+        ].join('\n'),
+      ),
+  );
 
   register(
     'size_an_audience',
