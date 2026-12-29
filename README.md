@@ -163,6 +163,12 @@ ai_company_search (credits, per company that matches)  →  generate_email with 
                                                        →  validate_email for addresses you already have (per address)
 ```
 
+### How many companies, and "give me more"
+
+`ai_company_search` takes `matches`: how many companies that fit are wanted, 10 by default. It checks websites until it has so many, until there are no more companies to check, or for about 50 seconds, and `message` says which, and how many were checked. One answer holds up to 50.
+
+`next_page_args` goes on with the same search: `{ "search_id": "…", "matches": 200 }`. The request and its filters are not sent again, and a company the search has shown does not come back. A plan has a limit of matches in one search, and the answer says when it is reached.
+
 ### Which tools an account sees
 
 The server asks the Generect API once per key what the account has access to (`GET /api/auth/users/me/`, free, cached for 5 minutes) and lists the tools that fit it. An account without people data access, which is every new account, sees the company, email and account tools only, without the realtime mode described below. Its company search is `ai_company_search`: `search_companies` is not listed to it, and exact filters go into `filters` of the same tool.

@@ -115,7 +115,7 @@ test('the prompts about companies hand over the words of the person and name onl
     const who = 'обсмажувальники кави в Техасі, які продають офісам';
     const found = await text('find_companies', { who, count: '20' });
     assert.match(found, new RegExp(`^Find 20 companies: ${who}$`, 'm'));
-    assert.match(found, /Stop at 20 matches/);
+    assert.match(found, /matches: 20\./);
     assert.match(await text('find_companies', { who }), /^Find 10 companies: /);
     const customers = await text('find_my_customers', { product: 'accounting software for dentists', where: 'Germany' });
     assert.match(customers, /accounting software for dentists/);
