@@ -193,6 +193,8 @@ Search and enrich run against the Generect database (sub-second, free counts) or
 
 `company_industries` accepts unknown values silently and returns zero results, which reads like "there are no such companies". The server therefore checks values before sending anything: unknown industries, headcount buckets and company types are refused locally with the closest valid names, and mis-cased values are corrected. `allow_unlisted_values: true` overrides the check.
 
+In `search_companies` and `count_companies` the database reads an industry or a location written another way ("Medical Device", "Praha", "Los Angeles, United States") as the one it stands for, and `note` or `advice` says so. A name it cannot read comes back as a 400 with the three closest names. Nothing is charged for that.
+
 The full vocabularies are exposed as resources:
 
 ```

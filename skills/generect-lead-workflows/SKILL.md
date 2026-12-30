@@ -56,21 +56,22 @@ Company filters that force the real-time lookup: `keywords`, `num_of_followers`,
 `revenues_range`, `department_headcount`, `headcount_growth`,
 `hiring_on_linkedin`. Drop them if cost matters more than reach.
 
-## Filter values are matched exactly
+## Filter values and unknown names
 
 | Filter | Unknown value |
 |--------|---------------|
-| `locations` | HTTP 400 "This location is not listed". A city needs its country: `"Berlin, Germany"`, not `"Berlin"` |
+| `locations` | another way to write a place ("Praha", "Los Angeles, United States", a small misspelling) is read as it, and `advice` or `note` says what was looked for; a name of several places ("Birmingham") is HTTP 400 with the three closest names |
 | `headcounts`, `company_types` | HTTP 400 naming the field |
-| `industries` | refused by the server before it is sent (`blocked_by_vocabulary` with `did_you_mean`); a name that slips through can return a successful **zero** instead of an error |
+| `industries` | the same: "Medical Device" is read as `Medical Devices`, "Fintech" is HTTP 400 with the three closest names. With `mode: "realtime"` the server refuses it before it is sent (`blocked_by_vocabulary` with `did_you_mean`) |
 
-`industries: ["Fintech"]` is not a LinkedIn industry. If you read a zero as "no
-such market" you will be wrong and the user will be misinformed.
+Tell the user when a name was read as another one. `industries: ["Fintech"]` is not
+a LinkedIn industry: pick from the names in the answer, and do not report "no such
+market".
 
 Read `generect://vocabulary/industries` (434 names, with parents),
 `generect://vocabulary/company-types` and `generect://vocabulary/headcounts`, and
-pick exact values. Trust the server's `blocked_by_vocabulary` and
-`vocabulary_warnings` output over your own guess. Common traps: Fintech →
+pick exact values. Trust the closest names of an answer, `blocked_by_vocabulary` and
+`vocabulary_warnings` over your own guess. Common traps: Fintech →
 `Financial Services`, SaaS → `Software Development`.
 
 ## Flow 1: size and list target companies

@@ -423,17 +423,46 @@ const V1 = '/api/v1';
 // 2026-09-04: "Fintech" -> 0 rows, $0, no error). Checking locally turns that
 // into the correct spelling before anything is sent or billed.
 function gateVocabulary(args: any, ...filterObjects: Array<Record<string, unknown> | undefined | null>) {
+  return gate(args, filterObjects, false);
+}
+
+/**
+ * The same for a company search. The database reads an industry written another way than LinkedIn does ("Medical
+ * Device") and answers one it does not know with the three closest names (PVP-50), so these are `asked` there
+ * instead of refused here. The live search takes listed names only.
+ */
+function gateCompanyVocabulary(args: any, body: Record<string, unknown>) {
+  return gate(args, [body], (args?.mode ?? 'auto') !== 'realtime');
+}
+
+function gate(
+  args: any,
+  filterObjects: Array<Record<string, unknown> | undefined | null>,
+  apiReadsIndustries: boolean,
+) {
   const problems = filterObjects.flatMap(f => checkVocabulary(f ?? null));
   const override = args?.allow_unlisted_values === true;
-  const blocking = override ? [] : problems.filter(p => p.severity === 'blocking');
-  const warnings = problems.filter(p => !blocking.includes(p));
+  const unknown = override ? [] : problems.filter(p => p.severity === 'blocking');
+  const asked = apiReadsIndustries ? unknown.filter(p => /industries$/.test(p.field)) : [];
+  const blocking = unknown.filter(p => !asked.includes(p));
+  const warnings = problems.filter(p => !unknown.includes(p));
   // A value that is right but spelled differently is fixed rather than reported:
   // matching is exact, so "software development" would otherwise return zero.
   let corrected = 0;
   if (blocking.length === 0) {
     for (const filters of filterObjects) corrected += applyCanonicalizations(filters, warnings);
   }
-  return { problems, blocking, warnings, corrected };
+  return { problems, blocking, asked, warnings, corrected };
+}
+
+/** The API refused an industry it was `asked` and named none like it, as it did before PVP-50 and the live search does. */
+function refusedWithoutHints(err: any, asked: VocabularyProblem[]) {
+  if (asked.length === 0 || err?.status !== 400) return null;
+  const said = [err?.detail?.industries, err?.detail?.exclude_industries].flat().map(String);
+  const unknown = said.filter(message => /does not exist/.test(message));
+  return unknown.length > 0 && !unknown.some(message => /Closest names:/.test(message))
+    ? vocabularyBlocked(asked)
+    : null;
 }
 
 function vocabularyBlocked(blocking: VocabularyProblem[]) {
@@ -1191,7 +1220,7 @@ const COMPANY_FILTERS = {
   industries: z
     .array(z.string())
     .describe(
-      'Company industries. Must match Generect industry names exactly (e.g. "Software Development"); unknown names are rejected with HTTP 400.',
+      'Company industries as LinkedIn names them (e.g. "Software Development"). A name written another way is read as the one it stands for and the answer says so; one that fits none is refused with the closest names, free.',
     )
     .optional(),
   exclude_industries: z.array(z.string()).describe('Industries to exclude.').optional(),
@@ -1210,7 +1239,7 @@ const COMPANY_FILTERS = {
   locations: z
     .array(z.string())
     .describe(
-      'HQ locations, as Generect lists places: a country, a state or region, or a city with its country ("Berlin, Germany"). A bare city name is refused with HTTP 400 "This location is not listed".',
+      'HQ locations: a country, a state or region, or a city with its state and country ("Austin, Texas, United States"). A place written another way ("Praha", a small misspelling) is read as the one it stands for and the answer says so; a name of several places ("Birmingham") is refused with the closest names, free.',
     )
     .optional(),
   exclude_locations: z.array(z.string()).describe('HQ locations to exclude, written as in locations.').optional(),
@@ -1263,7 +1292,7 @@ const COMPANY_FILTERS = {
   allow_unlisted_values: z
     .boolean()
     .describe(
-      "Escape hatch. This server checks industry, headcount and company-type values against the LinkedIn vocabularies before anything is sent or billed. Set true only when you are sure a value is valid and this server's vocabulary is out of date.",
+      "Escape hatch. This server checks headcount and company-type values, and industries for the live search, against the LinkedIn vocabularies before anything is sent or billed. Set true only when you are sure a value is valid and this server's vocabulary is out of date.",
     )
     .optional(),
 };
@@ -1494,6 +1523,7 @@ export function registerTools(server: McpServer, fetcher: Fetcher, apiBase: stri
       timeout_ms: PAGING.timeout_ms,
     },
     async (args, extra) => {
+      let asked: VocabularyProblem[] = [];
       try {
         const Authorization = await resolveAuthHeader(extra);
         const headers = apiHeaders(Authorization);
@@ -1502,7 +1532,8 @@ export function registerTools(server: McpServer, fetcher: Fetcher, apiBase: stri
         const dbUrl = `${apiBase}${V1}/search/database/companies/count/`;
         const rtUrl = `${apiBase}${V1}/search/realtime/companies/count/`;
 
-        const gate = gateVocabulary(args, body);
+        const gate = gateCompanyVocabulary(args, body);
+        asked = gate.asked;
         if (gate.blocking.length > 0) return vocabularyBlocked(gate.blocking);
         const warnings = gate.warnings.length > 0 ? gate.warnings : undefined;
         const noPeople = noPeopleData(Authorization);
@@ -1566,7 +1597,7 @@ export function registerTools(server: McpServer, fetcher: Fetcher, apiBase: stri
           throw err;
         }
       } catch (err: unknown) {
-        return apiError(err);
+        return refusedWithoutHints(err, asked) ?? apiError(err);
       }
     },
   );
@@ -1769,13 +1800,15 @@ export function registerTools(server: McpServer, fetcher: Fetcher, apiBase: stri
       ...PAGING,
     },
     async (args, extra) => {
+      let asked: VocabularyProblem[] = [];
       try {
         const Authorization = await resolveAuthHeader(extra);
         const headers = apiHeaders(Authorization);
         const body = toFilters(args);
         const rows = clampLimit(body);
 
-        const gate = gateVocabulary(args, body);
+        const gate = gateCompanyVocabulary(args, body);
+        asked = gate.asked;
         if (gate.blocking.length > 0) return vocabularyBlocked(gate.blocking);
 
         const noPeople = await noPeopleData(Authorization);
@@ -1834,7 +1867,7 @@ export function registerTools(server: McpServer, fetcher: Fetcher, apiBase: stri
           ...peopleDataFlag(noPeople),
         });
       } catch (err: unknown) {
-        return apiError(err);
+        return refusedWithoutHints(err, asked) ?? apiError(err);
       }
     },
   );
