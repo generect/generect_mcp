@@ -76,6 +76,9 @@ const CHECKED = {
 type Answer = { status: number; body: unknown };
 let search: Answer;
 let checks: Answer;
+/** What the API says of the saved search, and whether it takes the number of one alone (pvp-97). */
+let saved: Answer;
+let numberAlone: 'taken' | 'refused';
 const seen: Array<{ method: string; url: string; key: string; body: any }> = [];
 
 const api = (async (url: string, init: any = {}) => {
@@ -89,7 +92,10 @@ const api = (async (url: string, init: any = {}) => {
   if (String(url).includes(DESCRIPTION_SEARCH_PATH)) {
     if (key.startsWith('broken')) return json(500, { detail: 'boom' });
     if (!/^(open|covered)/.test(key)) return json(404, { detail: 'Not found.' });
+    if (method === 'GET' && String(url).endsWith('/req-1/')) return json(saved.status, saved.body);
     if (method === 'GET') return json(405, { detail: 'Method "GET" not allowed.' });
+    if (numberAlone === 'refused' && !String(url).endsWith('/check/') && !JSON.parse(init.body).query)
+      return json(400, { status: 'error', status_code: 400, detail: { query: ['Describe the companies.'] } });
     const { status, body } = String(url).endsWith('/check/') ? checks : search;
     return json(status, body);
   }
@@ -109,6 +115,8 @@ beforeEach(() => {
   seen.length = 0;
   search = { status: 200, body: FOUND };
   checks = { status: 200, body: CHECKED };
+  saved = { status: 200, body: { data: { ...FOUND.data, query: 'cheese' } } };
+  numberAlone = 'taken';
 });
 
 async function withClient<T>(key: string, work: (client: Client) => Promise<T>, mode: any = 'legacy'): Promise<T> {
@@ -268,6 +276,29 @@ test('"200 more": the number of the search is all that is sent, and the next ans
   const none = (await call({ search_id: 'req-1', matches: 200 })).structuredContent;
   assert.match(none.message, /^No more companies were found/);
   assert.deepEqual([none.returned, 'next_page_args' in none, 'not_checked' in none], [0, false, false]);
+});
+
+test('an API that takes no number alone (pvp-97 off) is sent the request of the saved search', async () => {
+  numberAlone = 'refused';
+  const request = { query: 'cheese', filters: FOUND.data.filters, offset_by: 5, more_of: 'req-1' };
+  for (const args of [{ matches: 20 }, { matches: 20, check_websites: false }]) {
+    seen.length = 0;
+    const r = await call({ search_id: 'req-1', ...args });
+    assert.notEqual(r.isError, true, JSON.stringify(r.content));
+    assert.equal(r.structuredContent.request_id, 'req-1');
+    const pages = posts().filter(p => p.url === SEARCH);
+    assert.deepEqual(
+      pages.map(p => p.body),
+      [
+        { more_of: 'req-1', limit_by: 20 },
+        { ...request, limit_by: 20 },
+      ],
+    );
+  }
+  saved = { status: 404, body: { detail: 'Not found.' } };
+  const gone = await call({ search_id: 'req-1', matches: 20 });
+  assert.equal(gone.isError, true);
+  assert.match(gone.content[0].text, /There is no such search on this account/);
 });
 
 test('the next call is offered with what is still missing', async () => {

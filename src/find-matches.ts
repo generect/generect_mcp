@@ -27,7 +27,8 @@ const EMPTY_PAGES = 3;
 /** The plan reads so many searches at once: it asks again after this, as the app does. */
 const TURN_AFTER_MS = 4_000;
 
-export type Post = (path: string, body: unknown) => Promise<any>;
+/** Asks the API; without a body it is a GET. */
+export type Post = (path: string, body?: unknown) => Promise<any>;
 
 /** Why it stopped. `failed`: the next page did not come, and what was found before it is still good. */
 export type Stop = 'found' | 'over' | 'dry' | 'time' | 'credits' | 'limit' | 'failed' | 'declined' | 'unchecked';
@@ -59,6 +60,26 @@ export function readNext(missing: number, read: number, matched: number): number
   return Math.min(ROUND, Math.ceil(missing / share));
 }
 
+/** An API with pvp-97 off takes no number alone: it says that the request is missing. */
+const wantsRequest = (error: any): boolean => error?.status === 400 && Boolean(error.detail?.query);
+
+/** A next page as the app asks for it: the saved search has the request, and the place is after all it has shown. */
+async function nextByRequest(post: Post, searchId: string, size: number): Promise<any> {
+  const { query, filters, companies, pages = [] } = (await post(`${encodeURIComponent(searchId)}/`))?.data ?? {};
+  const shown = [{ companies }, ...pages].reduce((n: number, page: any) => n + (page.companies?.length ?? 0), 0);
+  return post('', { more_of: searchId, query, filters, limit_by: size, offset_by: shown });
+}
+
+/** The next companies of an earlier search. */
+export async function nextPage(post: Post, searchId: string, size: number): Promise<any> {
+  try {
+    return await post('', { more_of: searchId, limit_by: size });
+  } catch (error) {
+    if (!wantsRequest(error)) throw error;
+    return nextByRequest(post, searchId, size);
+  }
+}
+
 export async function findMatches(
   post: Post,
   ask: { query?: string; filters?: unknown; offset?: number; searchId?: string; want: number },
@@ -81,6 +102,8 @@ export async function findMatches(
     answers: [],
     first: undefined,
   };
+  // With pvp-97 off a check takes no `seconds`, so a second page could outlast the client: one page an answer.
+  let onePage = false;
   let dry = 0;
   let empty = 0;
 
@@ -142,12 +165,16 @@ export async function findMatches(
 
   for (;;) {
     let answer: any;
+    const size = readNext(want - found.matched, found.checked, found.matched);
     try {
-      answer = await search(readNext(want - found.matched, found.checked, found.matched));
+      answer = await search(size);
     } catch (error) {
+      onePage = found.searchId !== undefined && wantsRequest(error);
+      if (onePage && found.answers.length) return { ...found, stop: 'time' };
       // nothing at all to show: the caller says what the API said
-      if (!found.answers.length) throw error;
-      return { ...found, stop: 'failed', error };
+      if (!onePage && !found.answers.length) throw error;
+      if (!onePage) return { ...found, stop: 'failed', error };
+      answer = await nextByRequest(post, found.searchId!, size);
     }
     found.answers.push(answer);
     const data = answer?.data ?? {};
@@ -178,9 +205,9 @@ export async function findMatches(
     if (found.matched >= want) return { ...found, stop: 'found' };
     if (stopped) return { ...found, stop: stopped };
     if (error) return { ...found, stop: 'unchecked', error };
-    if (!data.has_more || empty >= EMPTY_PAGES) return { ...found, stop: 'over' };
+    if (!data.has_more || empty >= (onePage ? 1 : EMPTY_PAGES)) return { ...found, stop: 'over' };
     if (dry >= DRY) return { ...found, stop: 'dry' };
-    if (left() < ROUND_NEEDS_MS) return { ...found, stop: 'time' };
+    if (onePage || left() < ROUND_NEEDS_MS) return { ...found, stop: 'time' };
   }
 }
 

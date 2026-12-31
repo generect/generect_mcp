@@ -299,3 +299,71 @@ test('a check that fails leaves the companies without verdicts and stops', async
   );
   assert.deepEqual([half.stop, half.checked, half.matched, half.rows.length], ['unchecked', 5, 2, 10]);
 });
+
+/** The API with pvp-97 off: a next page has the request and its place, and a check does not hear `seconds`. */
+function apiBefore(verdicts: string, broken = false) {
+  const calls: Array<{ path: string; body: any }> = [];
+  const filters = { description: 'Cheese', countries: ['France'] };
+  const pages: any[][] = [];
+  const post = async (path: string, body?: any) => {
+    calls.push({ path, body });
+    if (path.endsWith('/check/'))
+      return {
+        data: body.company_ids.map((id: string) => ({
+          company_id: id,
+          verdict: verdicts[+id] === 'm' ? 'match' : 'no',
+        })),
+      };
+    if (path) {
+      assert.deepEqual([path, body], ['page-1/', undefined], 'the saved search, with a GET');
+      if (broken) throw Object.assign(new Error('gone'), { status: 404, detail: 'Not found.' });
+      const [first, ...later] = pages.map(companies => ({ companies }));
+      return { data: { query: 'cheese makers', filters, ...first, ...(later.length ? { pages: later } : {}) } };
+    }
+    if (!body.query)
+      throw Object.assign(new Error('400'), { status: 400, detail: { query: ['Describe the companies.'] } });
+    if (pages.length) assert.deepEqual([body.more_of, body.filters], ['page-1', filters]);
+    const { offset_by: from, limit_by: size } = body;
+    const companies = [...verdicts.slice(from, from + size)].map((_, n) => ({ id: from + n }));
+    pages.push(companies);
+    const data = { request_id: `page-${pages.length}`, status: 'ok', companies, filters };
+    return { data: { ...data, has_more: from + size < verdicts.length } };
+  };
+  return { post, calls, places: () => calls.filter(c => c.body?.query).map(c => c.body.offset_by) };
+}
+
+test('pvp-97 is off: one page an answer, and the next call goes on from there', async () => {
+  const index = apiBefore(third(20));
+  const first = await findMatches(index.post, { query: 'cheese makers', want: 25 });
+  assert.deepEqual([first.stop, first.checked, first.error], ['time', 25, undefined]);
+  assert.match(said(first, 25), /The search is not over: next_page_args goes on with it\.$/);
+  const all = shown(first);
+  let found = first;
+  while (found.stop === 'time') {
+    found = await findMatches(index.post, { searchId: first.searchId, want: 25 });
+    assert.equal(found.searchId, 'page-1');
+    all.push(...shown(found));
+  }
+  assert.equal(found.stop, 'over');
+  assert.deepEqual(all, [...Array(60).keys()], 'no company twice, and none lost');
+  assert.deepEqual(index.places(), [0, 25, 50]);
+});
+
+test('pvp-97 is off: a page with nobody on it is the end, or it would be asked for for ever', async () => {
+  const { post } = apiBefore('mnn');
+  await findMatches(post, { query: 'cheese makers', want: 1 });
+  const more = async (path: string, body?: any) => {
+    const answer = await post(path, body);
+    if (body?.more_of) answer.data.has_more = true;
+    return answer;
+  };
+  assert.equal((await findMatches(more, { searchId: 'page-1', want: 5 })).stop, 'over');
+});
+
+test('pvp-97 is off: a search that cannot be read again is an error, and so is any other refusal', async () => {
+  await assert.rejects(findMatches(apiBefore('mnn', true).post, { searchId: 'page-1', want: 5 }), /gone/);
+  const over = Object.assign(new Error('over'), { status: 400, detail: { offset_by: ['The list ends at 1000.'] } });
+  const index = api({ verdicts: third(9), fail: () => over });
+  await assert.rejects(run(index, 5, { query: undefined, searchId: 'page-1' }), /over/);
+  assert.equal(index.calls.length, 1);
+});

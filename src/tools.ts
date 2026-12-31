@@ -32,7 +32,7 @@ import {
 import { installAccountView } from './account-view.js';
 import { accountMoney, accountPrices, isSearchPlan, planCredits } from './account-money.js';
 import { AI_SEARCH_DESCRIPTION, AI_SEARCH_NEXT_STEP } from './leads-off-texts.js';
-import { ANSWER_HOLDS, findMatches, said, type Found } from './find-matches.js';
+import { ANSWER_HOLDS, findMatches, nextPage, said, type Found } from './find-matches.js';
 import {
   checkVocabulary,
   applyCanonicalizations,
@@ -1944,11 +1944,11 @@ export function registerTools(server: McpServer, fetcher: Fetcher, apiBase: stri
         const Authorization = await resolveAuthHeader(extra);
         const headers = apiHeaders(Authorization);
         const wanted: number = args?.matches ?? args?.limit_by ?? DEFAULT_MATCHES;
-        const post = (path: string, body: unknown) =>
+        const post = (path: string, body?: unknown) =>
           callApi(
             fetcher,
             `${apiBase}${DESCRIPTION_SEARCH_PATH}${path}`,
-            { method: 'POST', headers, body: JSON.stringify(body) },
+            body === undefined ? { headers } : { method: 'POST', headers, body: JSON.stringify(body) },
             timeoutOf(args),
           );
         // Hosts keep the output schema with the tool list, and a field it does not know fails their check. Who sends
@@ -1958,17 +1958,14 @@ export function registerTools(server: McpServer, fetcher: Fetcher, apiBase: stri
 
         if (args?.check_websites === false) {
           const size = Math.min(wanted, MAX_LISTED);
-          const listed = await post(
-            '',
-            args?.search_id
-              ? { more_of: args.search_id, limit_by: size }
-              : {
-                  query,
-                  limit_by: size,
-                  offset_by: args?.offset_by ?? 0,
-                  ...(args?.filters ? { filters: args.filters } : {}),
-                },
-          );
+          const listed = args?.search_id
+            ? await nextPage(post, args.search_id, size)
+            : await post('', {
+                query,
+                limit_by: size,
+                offset_by: args?.offset_by ?? 0,
+                ...(args?.filters ? { filters: args.filters } : {}),
+              });
           const data = listed?.data ?? {};
           const companies: any[] = Array.isArray(data.companies) ? data.companies : [];
           const searchId = args?.search_id ?? data.request_id;
