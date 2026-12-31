@@ -115,7 +115,7 @@ test('a new account: the search by description comes first, and no text sells wh
   try {
     const { tools } = await client.listTools();
     assert.equal(tools[0].name, 'ai_company_search');
-    assert.equal(tools.length, 15, 'the fifteen of the Claude directory listing');
+    assert.equal(tools.length, 14, 'the fifteen of the Claude directory listing, less search_companies (PVP-96)');
     const misleading =
       /phone|realtime|real-time|\blive\b|people data|people access|confirm_spend|ceiling|\btier\b|wallet|negotiated|grants?\b|DEPRECATED|Alias for|most expensive/i;
     for (const tool of tools as any[]) {

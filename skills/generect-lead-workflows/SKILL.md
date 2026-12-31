@@ -1,6 +1,6 @@
 ---
 name: generect-lead-workflows
-description: Company search and enrichment, work emails from a person's first name, last name and company domain, and email verification with Generect, without spending the user's balance by surprise. Use when a task involves sizing or listing companies by ICP (industry, headcount, HQ location, company type, technologies), enriching a company list or CRM export, finding the work email of a named person at a known company, verifying email addresses, running bulk email or company jobs, or reporting Generect spend through the Generect MCP server or API. Contains the money model, the free first step, and end-to-end flows.
+description: Company search and enrichment, work emails from a person's first name, last name and company domain, and email verification with Generect, without spending the user's balance by surprise. Use when a task involves finding companies by what they do, sizing or listing companies by ICP (industry, headcount, HQ location, company type, technologies), enriching a company list or CRM export, finding the work email of a named person at a known company, verifying email addresses, running bulk email or company jobs, or reporting Generect spend through the Generect MCP server or API. Contains the money model, the free first step, and end-to-end flows.
 license: MIT
 ---
 
@@ -20,8 +20,18 @@ This skill keeps the free step first.
 Sizing a market is free. Use it. Always.
 
 ```
-count_companies (free)  →  search_companies (thin rows free, full rows per row)  →  enrich_company (per record found)  →  generate_email (per valid email)  →  validate_email (per address submitted)
+ai_company_search (credits of the plan, per company that matches)  →  enrich_company (per record found)  →  generate_email (per valid email)  →  validate_email (per address submitted)
 ```
+
+## Which company search
+
+- **`ai_company_search`** takes the request in the user's own words, in any language, and
+  checks every company on its own website. Use it whenever the user says which companies
+  they want, a plain industry included ("logistics companies in Spain"): no filter names
+  most businesses, and only this search shows why a company fits.
+- **`search_companies`** takes exact filters. It is listed only to accounts with people data
+  access. When it is not in the tool list, `ai_company_search` is the company search of the
+  account, and exact filters go into its `filters`.
 
 ## The money model
 
@@ -29,6 +39,7 @@ count_companies (free)  →  search_companies (thin rows free, full rows per row
 |-----------|--------|
 | `count_companies` (database mode) | **free** |
 | `get_balance`, `get_bulk_job`, `health`, the webhook tools (`list_webhooks`, `create_webhook`, `update_webhook`, `delete_webhook`, `test_webhook`) | **free** |
+| `ai_company_search` | in the credits of the plan (`get_balance`), per company that **matches**; the others are free, and so is a list without the website check (`check_websites: false`) |
 | `search_companies` with `detail: "thin"` (the default) | **free** up to a daily per-account row quota (resets 00:00 UTC) |
 | `search_companies` with `detail: "full"`, or in realtime mode | per returned row |
 | `enrich_company` | per record found; a miss is free |
@@ -56,26 +67,42 @@ Company filters that force the real-time lookup: `keywords`, `num_of_followers`,
 `revenues_range`, `department_headcount`, `headcount_growth`,
 `hiring_on_linkedin`. Drop them if cost matters more than reach.
 
-## Filter values are matched exactly
+## Filter values and unknown names
 
 | Filter | Unknown value |
 |--------|---------------|
-| `locations` | HTTP 400 "This location is not listed". A city needs its country: `"Berlin, Germany"`, not `"Berlin"` |
+| `locations` | another way to write a place ("Praha", "Los Angeles, United States", a small misspelling) may be read as it, and `advice` or `note` then says what was looked for; otherwise, as for a name of several places ("Birmingham"), it is HTTP 400, with the closest names when there are any. `mode: "realtime"` takes listed names only |
 | `headcounts`, `company_types` | HTTP 400 naming the field |
-| `industries` | refused by the server before it is sent (`blocked_by_vocabulary` with `did_you_mean`); a name that slips through can return a successful **zero** instead of an error |
+| `industries` | the same: "Medical Device" may be read as `Medical Devices`, and "Fintech" is refused with the closest names (HTTP 400, or `blocked_by_vocabulary`). With `mode: "realtime"` the server refuses it before it is sent (`blocked_by_vocabulary` with `did_you_mean`) |
 
-`industries: ["Fintech"]` is not a LinkedIn industry. If you read a zero as "no
-such market" you will be wrong and the user will be misinformed.
+Tell the user when a name was read as another one. `industries: ["Fintech"]` is not
+a LinkedIn industry: pick from the names in the answer, and do not report "no such
+market".
 
 Read `generect://vocabulary/industries` (434 names, with parents),
 `generect://vocabulary/company-types` and `generect://vocabulary/headcounts`, and
-pick exact values. Trust the server's `blocked_by_vocabulary` and
-`vocabulary_warnings` output over your own guess. Common traps: Fintech →
+pick exact values. Trust the closest names of an answer, `blocked_by_vocabulary` and
+`vocabulary_warnings` over your own guess. Common traps: Fintech →
 `Financial Services`, SaaS → `Software Development`.
 
-## Flow 1: size and list target companies
+## Flow 1: find companies by what they do
 
-Task: *"find 50 fintech companies in Germany with 51 to 200 people"*.
+Task: *"find 20 coffee roasters in Texas that sell to offices"*.
+
+1. `ai_company_search` with the request as `query`, in the same words, and `matches: 20`: how
+   many companies that fit are wanted. Do not turn the request into an industry yourself. `filters` in the answer shows how it was read; if something was
+   read wrong, call again with those filters corrected.
+2. Keep the companies with `verdict: "match"`. Show the name, the website and `quote`, the
+   sentence of the website that says they fit.
+3. Fewer matches than were asked for, or the user wants more: call again with
+   `next_page_args`. It goes on with the same search by its number (`search_id`) and brings no
+   company twice, so never page by hand or compare lists. `message` says how many companies
+   were checked. When there are no more, ask the user before you try a wider request.
+4. Report the `unsure` ones apart, and what `cost` of each answer says was charged.
+
+## Flow 1b: size and list by exact filters, when `search_companies` is listed
+
+Task: *"every company in Germany with 51 to 200 people filed under Financial Services"*.
 
 1. Translate to filters: `industries: ["Financial Services"]`,
    `locations: ["Germany"]`, `headcounts: ["51-200"]`.

@@ -33,6 +33,16 @@ export const PEOPLE_PROMPTS: ReadonlySet<string> = new Set([
   'enrich_my_list',
 ]);
 
+/**
+ * Not listed to an account of the new product (no people data) that has ai_company_search (PVP-96): asked for
+ * "logistics companies in Spain", a model took the filters in four requests of ten, and the person got rows without
+ * a website or a reason. An account with people data keeps the tool: its people have work built on it.
+ */
+export const REPLACED_BY_AI_SEARCH: ReadonlySet<string> = new Set(['search_companies']);
+
+/** Prompts whose procedure runs on ai_company_search. Listed to the accounts that have it. */
+export const AI_SEARCH_PROMPTS: ReadonlySet<string> = new Set(['find_companies', 'find_my_customers']);
+
 /** The API's own words for a covered account (api_parser legal/leads_off.py MESSAGE). */
 export const LEADS_OFF_MESSAGE =
   'People data is not available on this account. You can search and enrich companies, and find or verify a work email from a first name, a last name and a company domain.';
@@ -63,6 +73,8 @@ interface Entry {
 const PEPPER = randomBytes(32);
 const cache = new Map<string, Entry>();
 const pending = new Map<string, Promise<boolean | null>>();
+/** The APIs without DESCRIPTION_SEARCH_ACCESS_PATH when last asked, and until when they are not asked for it again. */
+const withoutAccessPath = new Map<string, number>();
 
 function cacheKey(question: string, apiBase: string, authorization: string): string {
   return createHmac('sha256', PEPPER).update(`${question}\n${apiBase}\n${authorization}`).digest('hex');
@@ -72,6 +84,7 @@ function cacheKey(question: string, apiBase: string, authorization: string): str
 export function resetAccountAccessCache(): void {
   cache.clear();
   pending.clear();
+  withoutAccessPath.clear();
 }
 
 function logAccess(data: Record<string, unknown>) {
@@ -95,16 +108,21 @@ export function leadsOffFromMe(body: unknown): boolean | null {
   return null;
 }
 
+/** What a question found out: the account's yes, no or unknown, and the HTTP status it came from. */
+interface Found {
+  status: number;
+  answer: boolean | null;
+}
+
 /**
- * One free GET per credential per `ttlMs` that answers a yes/no question about its
+ * One free lookup per credential per `ttlMs` that answers a yes/no question about its
  * account with true, false, or null (unknown). Concurrent lists for the same
  * credential share one lookup.
  */
 function createQuestion(
   field: string,
-  path: string,
-  /** `get` is for a second question within the same `timeoutMs`. */
-  read: (res: Response, get: (path: string) => Promise<Response>) => Promise<boolean | null>,
+  /** Asks with a GET, or with a second one, all within `timeoutMs`. */
+  find: (get: (path: string) => Promise<Response>) => Promise<Found>,
   fetcher: Fetcher,
   apiBase: string,
   options: AccessOptions,
@@ -119,8 +137,8 @@ function createQuestion(
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     const started = Date.now();
-    const get = (asked: string) =>
-      fetcher(`${apiBase}${asked}`, {
+    const get = (path: string) =>
+      fetcher(`${apiBase}${path}`, {
         method: 'GET',
         headers: {
           Authorization: authorization,
@@ -130,9 +148,8 @@ function createQuestion(
         signal: controller.signal,
       });
     try {
-      const res = await get(path);
-      const answer = await read(res, get);
-      logAccess({ status: res.status, [field]: answer, ms: Date.now() - started });
+      const { status, answer } = await find(get);
+      logAccess({ status, [field]: answer, ms: Date.now() - started });
       return answer;
     } catch (err) {
       logAccess({ status: null, [field]: null, ms: Date.now() - started, error: String(err) });
@@ -173,8 +190,10 @@ function createQuestion(
 export function createAccountAccess(fetcher: Fetcher, apiBase: string, options: AccessOptions = {}) {
   const { ask, peek } = createQuestion(
     'leads_off',
-    '/api/auth/users/me/',
-    async res => (res.ok ? leadsOffFromMe(await res.json()) : null),
+    async get => {
+      const res = await get('/api/auth/users/me/');
+      return { status: res.status, answer: res.ok ? leadsOffFromMe(await res.json()) : null };
+    },
     fetcher,
     apiBase,
     options,
@@ -205,25 +224,33 @@ export const DESCRIPTION_SEARCH_ACCESS_PATH = `${DESCRIPTION_SEARCH_PATH}access/
  */
 export const CHOSEN_ACCOUNT_TOOLS: ReadonlySet<string> = new Set(['ai_company_search']);
 
+const ASK_FOR_THE_PATH_AGAIN_MS = 60 * 60 * 1000;
+
 /**
  * "Is the company search by description open for this credential?"
  *
- * Until 0.17.1 the question was a GET of the search itself, a POST: 405 to an account that has it,
- * 404 to the rest. It worked, and left an error in the request log of every client that connected
- * (PVP-87). An API that does not have the access path yet answers it 404 to everybody, and only
- * such an API is still asked the old way.
+ * Until 0.19.1 the question was a GET of the search itself, a POST: 405 to an account that has it, 404 to the rest.
+ * It worked, and left an error in the request log of every client that connected (PVP-87): 250 a day, most of the
+ * errors of this server. The access path answers 200 to both.
+ *
+ * An API without that path, or with its flag `pvp-87` off, answers it 404 to everybody. It is then asked the old way,
+ * and for the path once an hour: with every account, that would be two errors where there was one.
  */
 export function createDescriptionSearchAccess(fetcher: Fetcher, apiBase: string, options: AccessOptions = {}) {
+  const now = options.now ?? Date.now;
   const { ask } = createQuestion(
     'description_search',
-    DESCRIPTION_SEARCH_ACCESS_PATH,
-    async (res, get) => {
-      if (res.status === 404) {
-        const { status } = await get(DESCRIPTION_SEARCH_PATH);
-        return status === 405 ? true : status === 404 ? false : null;
+    async get => {
+      if ((withoutAccessPath.get(apiBase) ?? 0) <= now()) {
+        const res = await get(DESCRIPTION_SEARCH_ACCESS_PATH);
+        if (res.status !== 404) {
+          const available = res.ok ? ((await res.json()) as any)?.data?.available : null;
+          return { status: res.status, answer: typeof available === 'boolean' ? available : null };
+        }
+        withoutAccessPath.set(apiBase, now() + ASK_FOR_THE_PATH_AGAIN_MS);
       }
-      const available = res.ok ? ((await res.json()) as any)?.data?.available : null;
-      return typeof available === 'boolean' ? available : null;
+      const { status } = await get(DESCRIPTION_SEARCH_PATH);
+      return { status, answer: status === 405 ? true : status === 404 ? false : null };
     },
     fetcher,
     apiBase,

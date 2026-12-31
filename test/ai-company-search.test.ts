@@ -36,8 +36,14 @@ const FOUND = {
     request_id: 'req-1',
     status: 'ok',
     message: '',
-    companies: [company('1', 'Ovens'), company('2', 'Quiet'), company('3', 'Chevre'), company('4', 'Maybe'), company('5', 'Tomme')],
-    has_more: true,
+    companies: [
+      company('1', 'Ovens'),
+      company('2', 'Quiet'),
+      company('3', 'Chevre'),
+      company('4', 'Maybe'),
+      company('5', 'Tomme'),
+    ],
+    has_more: false,
     filters: { description: 'Makes cheese', countries: ['France'] },
     not_applied: ['export to CSV'],
     warnings: [],
@@ -78,6 +84,9 @@ let search: Answer;
 let checks: Answer;
 /** Does the API have the access path (PVP-87)? Before it, a GET of the search told. */
 let hasAccessPath: boolean;
+/** What the API says of the saved search, and whether it takes the number of one alone (pvp-97). */
+let saved: Answer;
+let numberAlone: 'taken' | 'refused';
 const seen: Array<{ method: string; url: string; key: string; body: any }> = [];
 
 const api = (async (url: string, init: any = {}) => {
@@ -93,7 +102,10 @@ const api = (async (url: string, init: any = {}) => {
     const open = /^(open|covered)/.test(key);
     if (hasAccessPath && String(url) === ACCESS) return json(200, { data: { available: open } });
     if (!open || String(url) === ACCESS) return json(404, { detail: 'Not found.' });
+    if (method === 'GET' && String(url).endsWith('/req-1/')) return json(saved.status, saved.body);
     if (method === 'GET') return json(405, { detail: 'Method "GET" not allowed.' });
+    if (numberAlone === 'refused' && !String(url).endsWith('/check/') && !JSON.parse(init.body).query)
+      return json(400, { status: 'error', status_code: 400, detail: { query: ['Describe the companies.'] } });
     const { status, body } = String(url).endsWith('/check/') ? checks : search;
     return json(status, body);
   }
@@ -114,6 +126,8 @@ beforeEach(() => {
   hasAccessPath = true;
   search = { status: 200, body: FOUND };
   checks = { status: 200, body: CHECKED };
+  saved = { status: 200, body: { data: { ...FOUND.data, query: 'cheese' } } };
+  numberAlone = 'taken';
 });
 
 async function withClient<T>(key: string, work: (client: Client) => Promise<T>, mode: any = 'legacy'): Promise<T> {
@@ -138,6 +152,13 @@ const call = (args: Record<string, unknown>, key = 'open-1') =>
     return (await client.callTool({ name: TOOL, arguments: args })) as any;
   });
 const posts = () => seen.filter(s => s.method === 'POST' && s.url.includes(DESCRIPTION_SEARCH_PATH));
+/** What was sent; how long a check may take depends on the clock and is looked at on its own. */
+const sent = () =>
+  posts().map(p => {
+    const { seconds, ...body } = p.body;
+    assert.equal(p.url.endsWith('/check/'), seconds >= 40 && seconds <= 45, `${p.url} ${seconds}`);
+    return [p.url, body];
+  });
 
 for (const mode of ['legacy', { pin: '2026-07-28' }]) {
   const era = typeof mode === 'string' ? '2025-11-25' : mode.pin;
@@ -150,19 +171,46 @@ for (const mode of ['legacy', { pin: '2026-07-28' }]) {
   });
 }
 
-test('an API without the access path is asked the old way', async () => {
+test('an API without the access path is asked the old way, and not asked for the path again with every account', async () => {
   hasAccessPath = false;
   assert.ok((await names('open-1')).includes(TOOL));
   assert.deepEqual(await names('other-1'), [...LISTED_TOOLS]);
+  assert.ok((await names('open-2')).includes(TOOL));
+  // One answer more than before 0.19.1 in the log of the API, not one with every connection.
   assert.deepEqual(
     seen.filter(s => s.url === ACCESS || s.url === SEARCH).map(s => [s.key, s.method, s.url]),
     [
       ['open-1', 'GET', ACCESS],
       ['open-1', 'GET', SEARCH],
-      ['other-1', 'GET', ACCESS],
       ['other-1', 'GET', SEARCH],
+      ['open-2', 'GET', SEARCH],
     ],
   );
+});
+
+test('an API that got the access path is asked by it within the hour', async () => {
+  let clock = 0;
+  let hasPath = false;
+  const asked: string[] = [];
+  const api = (async (url: string) => {
+    asked.push(String(url).replace('https://api.test', ''));
+    if (!String(url).endsWith(DESCRIPTION_SEARCH_ACCESS_PATH)) return new Response('{}', { status: 405 });
+    return hasPath ? new Response('{"data": {"available": true}}') : new Response('{}', { status: 404 });
+  }) as unknown as typeof fetch;
+  const { isOpen } = createDescriptionSearchAccess(api, 'https://api.test', { now: () => clock });
+  assert.equal(await isOpen('Token a'), true);
+  hasPath = true;
+  clock += 59 * 60 * 1000;
+  assert.equal(await isOpen('Token a'), true);
+  clock += 2 * 60 * 1000;
+  for (const key of ['Token b', 'Token c']) assert.equal(await isOpen(key), true);
+  assert.deepEqual(asked, [
+    DESCRIPTION_SEARCH_ACCESS_PATH,
+    DESCRIPTION_SEARCH_PATH,
+    DESCRIPTION_SEARCH_PATH,
+    DESCRIPTION_SEARCH_ACCESS_PATH,
+    DESCRIPTION_SEARCH_ACCESS_PATH,
+  ]);
 });
 
 test('an account without people data can have it too', async () => {
@@ -214,7 +262,7 @@ test('an API that does not answer keeps the tool hidden, and is asked again soon
   }
 });
 
-test('the likeliest company first, each with what its website says', async () => {
+test('the ones that fit first, each with what its website says; the rest are counted', async () => {
   const r = await call({ query: 'small companies in France that make cheese' });
   assert.notEqual(r.isError, true, JSON.stringify(r.content));
   const out = r.structuredContent;
@@ -224,10 +272,9 @@ test('the likeliest company first, each with what its website says', async () =>
       ['Chevre', 'match'],
       ['Tomme', 'match'],
       ['Maybe', 'unsure'],
-      ['Quiet', 'unknown'],
-      ['Ovens', 'no'],
     ],
   );
+  assert.match(out.message, /^2 companies that fit, 5 checked\. There are no more companies to check/);
   const { probability, line, quote, quote_in_english, source_url, domain, location } = out.companies[0];
   assert.deepEqual(
     { probability, line, quote, quote_in_english, source_url, domain, location },
@@ -244,24 +291,117 @@ test('the likeliest company first, each with what its website says', async () =>
   assert.deepEqual(out.filters, { description: 'Makes cheese', countries: ['France'] });
   assert.deepEqual(out.not_applied, ['export to CSV']);
   assert.equal(out.cost.amount_charged_usd, 0);
-  assert.deepEqual(
-    posts().map(p => [p.url, p.body]),
-    [
-      [SEARCH, { query: 'small companies in France that make cheese', limit_by: 10, offset_by: 0 }],
-      [`${SEARCH}req-1/check/`, { company_ids: ['1', '2', '3', '4', '5'] }],
-    ],
-  );
+  assert.deepEqual(sent(), [
+    [SEARCH, { query: 'small companies in France that make cheese', limit_by: 10, offset_by: 0 }],
+    [`${SEARCH}req-1/check/`, { company_ids: ['1', '2', '3', '4', '5'] }],
+  ]);
 });
 
-test('the next page carries everything the first one was asked with', async () => {
+test('the unsure ones are a few, and a client with the old list of parameters starts where it asks', async () => {
+  const many = Array.from({ length: 20 }, (_, n) => String(n + 1));
+  const companies = many.map(id => ({ ...FOUND.data.companies[0], id }));
+  search = { status: 200, body: { ...FOUND, data: { ...FOUND.data, companies } } };
+  checks = { status: 200, body: { ...CHECKED, data: many.map(id => check(id, 'unsure', 0.5)) } };
+  const out = (await call({ query: 'cheese', limit_by: 20, offset_by: 40 })).structuredContent;
+  assert.equal(out.returned, 15);
+  assert.match(out.message, /^0 companies that fit, 20 checked\./);
+  assert.deepEqual(posts()[0].body, { query: 'cheese', limit_by: 20, offset_by: 40 });
+});
+
+test('a quick list: no website is read, and the next one is asked for by the number of the search', async () => {
+  search = { status: 200, body: { ...FOUND, data: { ...FOUND.data, has_more: true } } };
   const filters = { description: 'Makes cheese', countries: ['France'], some_new_filter: ['x'] };
-  const args = { query: 'cheese', limit_by: 5, offset_by: 5, filters, check_websites: false };
-  const r = await call(args);
+  // a client that still has the old list of parameters
+  const r = await call({ query: 'cheese', limit_by: 5, offset_by: 5, filters, check_websites: false });
   assert.deepEqual(posts()[0].body, { query: 'cheese', limit_by: 5, offset_by: 5, filters });
   assert.equal(posts().length, 1, 'no website is read');
-  assert.deepEqual(r.structuredContent.next_page_args, { ...args, offset_by: 10 });
   assert.equal(r.structuredContent.companies[0].name, 'Ovens', "the API's own order");
   assert.equal('verdict' in r.structuredContent.companies[0], false);
+  const next = r.structuredContent.next_page_args;
+  assert.deepEqual(next, { search_id: 'req-1', matches: 5, check_websites: false });
+  const more = (await call(next)).structuredContent;
+  assert.deepEqual(posts()[1].body, { more_of: 'req-1', limit_by: 5 });
+  assert.equal(more.request_id, 'req-1', 'the number stays the one of the first page');
+  await call({ query: 'cheese', matches: 1000, check_websites: false });
+  assert.equal(posts()[2].body.limit_by, 100);
+});
+
+test('"200 more": the number of the search is all that is sent, and the next answer has it too', async () => {
+  const more = {
+    data: { ...FOUND.data, request_id: 'req-9', companies: FOUND.data.companies.slice(0, 1), has_more: false },
+  };
+  search = { status: 200, body: more };
+  const out = (await call({ search_id: 'req-1', matches: 200 })).structuredContent;
+  assert.deepEqual(sent(), [
+    [SEARCH, { more_of: 'req-1', limit_by: 25 }],
+    [`${SEARCH}req-9/check/`, { company_ids: ['1'] }],
+  ]);
+  assert.equal(out.request_id, 'req-1');
+  assert.deepEqual([out.matched, out.checked, out.returned], [0, 1, 0]);
+  assert.equal('next_page_args' in out, false, 'the search is over');
+  search = { status: 200, body: { data: { ...more.data, companies: [] } } };
+  const none = (await call({ search_id: 'req-1', matches: 200 })).structuredContent;
+  assert.match(none.message, /^No more companies were found/);
+  assert.deepEqual([none.returned, 'next_page_args' in none, 'not_checked' in none], [0, false, false]);
+});
+
+test('an API that takes no number alone (pvp-97 off) is sent the request of the saved search', async () => {
+  numberAlone = 'refused';
+  const request = { query: 'cheese', filters: FOUND.data.filters, offset_by: 5, more_of: 'req-1' };
+  for (const args of [{ matches: 20 }, { matches: 20, check_websites: false }]) {
+    seen.length = 0;
+    const r = await call({ search_id: 'req-1', ...args });
+    assert.notEqual(r.isError, true, JSON.stringify(r.content));
+    assert.equal(r.structuredContent.request_id, 'req-1');
+    const pages = posts().filter(p => p.url === SEARCH);
+    assert.deepEqual(
+      pages.map(p => p.body),
+      [
+        { more_of: 'req-1', limit_by: 20 },
+        { ...request, limit_by: 20 },
+      ],
+    );
+  }
+  saved = { status: 404, body: { detail: 'Not found.' } };
+  const gone = await call({ search_id: 'req-1', matches: 20 });
+  assert.equal(gone.isError, true);
+  assert.match(gone.content[0].text, /There is no such search on this account/);
+});
+
+test('the next call is offered with what is still missing', async () => {
+  let clock = 0;
+  const real = Date.now;
+  Date.now = () => (clock += 25_000);
+  try {
+    search = { status: 200, body: { ...FOUND, data: { ...FOUND.data, has_more: true } } };
+    const out = (await call({ query: 'cheese', matches: 25 })).structuredContent;
+    assert.deepEqual(out.next_page_args, { search_id: 'req-1', matches: 23 });
+    assert.match(out.message, /The search is not over/);
+  } finally {
+    Date.now = real;
+  }
+});
+
+test('the counts are fields only for a client that knows them: a cached output schema refuses others', async () => {
+  const old = (await call({ query: 'cheese' })).structuredContent;
+  assert.ok(!('matched' in old) && !('checked' in old));
+  assert.deepEqual((await call({ query: 'cheese', limit_by: 3 })).structuredContent.matched, undefined);
+  const known = (await call({ query: 'cheese', matches: 10 })).structuredContent;
+  assert.deepEqual([known.matched, known.checked], [2, 5]);
+});
+
+test('neither a request nor a number: nothing is sent', async () => {
+  const r = await call({ matches: 5 });
+  assert.equal(r.isError, true);
+  assert.match(r.content[0].text, /query is the companies wanted/);
+  assert.equal(posts().length, 0);
+});
+
+test('a number that is no search of the account is said to be one', async () => {
+  search = { status: 404, body: { detail: 'Not found.' } };
+  const r = await call({ search_id: 'someone-elses' });
+  assert.equal(r.isError, true);
+  assert.match(r.content[0].text, /There is no such search on this account/);
 });
 
 test('what the API charges is reported, the search and the check together', async () => {
@@ -274,16 +414,36 @@ test('a check that fails leaves the companies, without verdicts', async () => {
   checks = { status: 503, body: { detail: 'Try again in a minute.' } };
   const out = (await call({ query: 'cheese' })).structuredContent;
   assert.equal(out.returned, 5);
-  assert.equal(out.not_checked, 'Try again in a minute.');
+  assert.equal(out.not_checked, '5 of 5 companies were not checked: Try again in a minute.');
+  assert.equal('message' in out, false, 'nothing was checked, and not_checked says so');
   assert.equal(out.cost.amount_charged_usd, 0);
   checks = { status: 404, body: { detail: 'Not found.' } }; // the check is released apart from the search
   const later = (await call({ query: 'cheese' })).structuredContent;
   assert.equal(later.returned, 5);
-  assert.match(later.not_checked, /could not be checked/);
+  assert.equal(later.not_checked, '5 of 5 companies were not checked: their websites could not be read.');
+});
+
+test('a website that did not open in time: the company is there, last, and is not counted as checked', async () => {
+  checks = {
+    status: 200,
+    body: { ...CHECKED, data: CHECKED.data.map(row => (row.company_id === '1' ? check('1', 'failed', null) : row)) },
+  };
+  const out = (await call({ query: 'cheese', matches: 10 })).structuredContent;
+  assert.deepEqual([out.matched, out.checked, out.returned], [2, 4, 4]);
+  assert.equal(out.companies.at(-1).id, '1');
+  assert.equal('verdict' in out.companies.at(-1), false);
+  assert.equal(out.not_checked, '1 of 5 companies were not checked: their websites did not open in time.');
 });
 
 test('a request that is not a company search is answered with why, and nothing is checked', async () => {
-  const declined = { request_id: 'req-2', status: 'declined', message: 'Describe companies.', companies: [], has_more: false, filters: {} };
+  const declined = {
+    request_id: 'req-2',
+    status: 'declined',
+    message: 'Describe companies.',
+    companies: [],
+    has_more: false,
+    filters: {},
+  };
   search = { status: 200, body: { data: declined, meta: { amount_charged: 0 } } };
   const out = (await call({ query: 'verify my emails' })).structuredContent;
   assert.deepEqual([out.status, out.message, out.returned], ['declined', 'Describe companies.', 0]);

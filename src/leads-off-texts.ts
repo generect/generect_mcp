@@ -15,7 +15,13 @@ import { listPrice } from './pricing.js';
 
 /** What the company search by description does; what it costs depends on the account. */
 export const AI_SEARCH_DESCRIPTION =
-  'Companies found by what they do, make or sell, asked for in plain words in any language: "small companies in France that make cheese", "agencies that run cold outreach for SaaS", "who builds cargo bikes in Denmark". It covers the requests that search_companies cannot express, because no industry filter names the business: niches, specialties, potential customers of a product. Countries, sizes and years in the text become exact filters. Each company is then checked on its own website: `verdict` (match, unsure, no, unknown), `probability` from 0 to 1, a line about it and the sentence of the website that shows it, with a translation. The likeliest come first. A check of 10 websites usually takes 3 to 15 seconds, at most 45. `filters` in the answer is what the text was read as.';
+  'Companies found by what they do, make or sell, asked for in plain words in any language: "small companies in France that make cheese", "logistics companies in Spain", "hospitals in Canada with more than 1,000 people", "who could need our HR software in Sweden". The request goes in as it was said: countries, cities, sizes, founding years and industries in it become exact filters, and the rest is matched with what each company does. So one request covers a plain industry, a niche and the customers of a product. Every company is checked on its own website: `verdict` (match or unsure), `probability` from 0 to 1, a line about it and the sentence of the website that shows it, with a translation. `matches` is how many companies that fit are wanted: websites are read until there are so many or no more companies to read, and `message` says how many were checked and why it stopped. `next_page_args` goes on with the same search and brings no company twice. An answer usually takes 10 to 60 seconds. `filters` in it is what the text was read as.';
+
+/** What it takes from a plan. Credits and plans: api_parser subscription/search_plans.py (COSTS, FREE_TIER). */
+const AI_SEARCH_PRICE = '10 for each company that matches, nothing for the others';
+
+/** What the step after a count costs an account whose company search this is. */
+export const AI_SEARCH_NEXT_STEP = `free without the website check (check_websites: false); with it, credits of the plan: ${AI_SEARCH_PRICE}`;
 
 const SHORT_RECORD = 'Default true: a short summary of each company. false: the whole record.';
 
@@ -27,13 +33,13 @@ export interface ToolTexts {
 }
 
 export const LEADS_OFF_TEXTS: Record<string, ToolTexts> = {
-  // Credits and plans: api_parser subscription/search_plans.py (COSTS, FREE_TIER).
   ai_company_search: {
-    description: `${AI_SEARCH_DESCRIPTION} Paid with the plan's monthly credits: 10 for each company that matches, nothing for the others. The Free plan has 1,250 credits a month.`,
+    description: `${AI_SEARCH_DESCRIPTION} Paid with the plan's monthly credits: ${AI_SEARCH_PRICE}. The Free plan has 1,250 credits a month.`,
   },
   count_companies: {
     title: 'Count companies by filters',
-    description: 'How many companies fit exact filters: industry, headcount, HQ location, company type. Free.',
+    description:
+      'How many companies fit exact filters: industry, headcount, HQ location, company type. The answer is the number, without the companies. Free.',
   },
   search_companies: {
     title: 'List companies by filters',
@@ -105,5 +111,5 @@ export const LEADS_OFF_FILTER_TEXTS: Record<string, string> = {
   linkedins_links: 'Only these companies, by LinkedIn page.',
   technologies: 'Technologies the company uses, from the specialities it lists.',
   allow_unlisted_values:
-    'Default false: an industry, headcount or company type this server does not know is reported back with its closest names, and nothing is sent. true sends the values as they are.',
+    'Default false: a headcount or company type this server does not know is reported back with its closest names, and nothing is sent. true sends the values as they are.',
 };

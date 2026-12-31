@@ -174,7 +174,13 @@ export function audienceView(toolName: string | undefined, args: any, data: any,
   const est = data.next_step_estimate ?? {};
   const facts: string[] = [];
   if (data.mode === 'database')
-    facts.push(fact(`First 25 ${noun}`, est.thin_search ? 'Free' : usd(est.search_cost_for?.['25_rows'], fmt)));
+    // ai_company_search: the account's search is that one, and a list without the website check is free (PVP-96)
+    facts.push(
+      fact(
+        `First 25 ${noun}`,
+        est.thin_search || est.ai_company_search ? 'Free' : usd(est.search_cost_for?.['25_rows'], fmt),
+      ),
+    );
   else if (est.search_cost_for?.['25_rows'] != null)
     facts.push(fact(`First 25 ${noun}`, usd(est.search_cost_for['25_rows'], fmt)));
   if (!companies && est.email_usd_per_valid_email != null)
