@@ -1079,6 +1079,69 @@ test('search_leads: an unknown seniority is a warning, not a refusal (the engine
   assert.ok(r.vocabulary_warnings[0].did_you_mean.includes('Owner / Partner'));
 });
 
+// PVP-50: the company database search reads a name written another way, or names the three closest
+const NO_SUCH_INDUSTRY = (said: string) => ({
+  status: 400,
+  body: { status: 'error', status_code: 400, detail: { industries: [`Object with name=${said}`] } },
+});
+const COMPANY_TOOLS = ['count_companies', 'search_companies'];
+
+for (const tool of COMPANY_TOOLS) {
+  test(`${tool}: an industry written another way is the API's to read, and its words come back`, async () => {
+    const message = '"Medical Device" is not in our list of industries, so it was read as "Medical Devices".';
+    const answer = {
+      data: { results_count: 7, companies: [] },
+      meta: { amount_charged: 0 },
+      search_notices: [{ code: 'industry_read_as', industry: 'Medical Device', read_as: ['Medical Devices'], message }],
+    };
+    const { tools, calls } = harness([TIER_ROUTE, { match: /search\/database\/companies/, body: answer }]);
+    const r = out(await tools[tool]({ industries: ['Medical Device'], exclude_industries: ['Fintech'] }, EXTRA));
+    const sent = calls.find(c => /search/.test(c.url))!.body;
+    assert.deepEqual([sent.industries, sent.exclude_industries], [['Medical Device'], ['Fintech']]);
+    assert.equal(r.results_count, 7);
+    assert.equal(r.advice ?? r.note, message);
+    assert.equal(r.vocabulary_warnings, undefined);
+  });
+
+  test(`${tool}: a name the API cannot read comes back with its three closest ones`, async () => {
+    const said = 'Fintech does not exist. Closest names: "Financial Services", "Banking", "Software Development".';
+    const { tools } = harness([TIER_ROUTE, { match: /search\/database\/companies/, ...NO_SUCH_INDUSTRY(said) }]);
+    const r = await tools[tool]({ industries: ['Fintech'] }, EXTRA);
+    assert.equal(r.isError, true);
+    assert.deepEqual(out(r).detail, { industries: [`Object with name=${said}`] });
+  });
+
+  test(`${tool}: an API that names none leaves the hints to this server`, async () => {
+    const { tools } = harness([
+      TIER_ROUTE,
+      { match: /search\/database\/companies/, ...NO_SUCH_INDUSTRY('Fintech does not exist.') },
+    ]);
+    const r = out(await tools[tool]({ industries: ['Fintech'] }, EXTRA));
+    assert.equal(r.status, 'not_sent');
+    assert.ok(r.blocked_by_vocabulary[0].did_you_mean.includes('Financial Services'));
+  });
+
+  test(`${tool}: the live search takes listed industries only, and a bad size is refused beside a readable industry`, async () => {
+    const { tools, calls } = harness([TIER_ROUTE]);
+    const live = out(await tools[tool]({ industries: ['Fintech'], mode: 'realtime' }, EXTRA));
+    const size = out(await tools[tool]({ industries: ['Medical Device'], headcounts: ['50-200'] }, EXTRA));
+    assert.deepEqual(
+      [live, size].map(r => r.blocked_by_vocabulary.map((p: any) => p.value)),
+      [['Fintech'], ['50-200']],
+    );
+    assert.ok(!calls.some(c => /search/.test(c.url)));
+  });
+}
+
+test('count_companies: a listed industry in other letters is still corrected beside one the API reads', async () => {
+  const { tools, calls } = harness([
+    TIER_ROUTE,
+    { match: /companies\/count/, body: { data: { results_count: 1 }, meta: { amount_charged: 0 } } },
+  ]);
+  await tools.count_companies({ industries: ['software development', 'Medical Device'] }, EXTRA);
+  assert.deepEqual(calls.find(c => /count/.test(c.url))!.body.industries, ['Software Development', 'Medical Device']);
+});
+
 test('count_companies: a bad headcount bucket is caught locally instead of costing a 400 round trip', async () => {
   const { tools, calls } = harness([TIER_ROUTE]);
   const r = out(await tools.count_companies({ industries: ['Software Development'], headcounts: ['50-200'] }, EXTRA));
@@ -2443,7 +2506,7 @@ test('a 403 leads_off on any people tool becomes plain words and a next step, no
     assert.equal(r.code, 'leads_off', tool);
     assert.equal(r.reason, 'leads_off', tool);
     assert.equal(r.message, message, tool);
-    assert.match(r.next_step, /search_companies/, tool);
+    assert.match(r.next_step, /search companies and count them/, tool);
     assert.match(r.next_step, /generate_email from first_name, last_name and the company domain/, tool);
     assert.equal(r.cost.amount_charged_usd, 0, tool);
     // Google Connected Apps reads only the text: the same JSON must be there.

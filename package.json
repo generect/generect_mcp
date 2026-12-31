@@ -1,6 +1,6 @@
 {
   "name": "generect-ultimate-mcp",
-  "version": "0.17.0",
+  "version": "0.19.0",
   "mcpName": "com.generect/generect-mcp",
   "type": "module",
   "description": "Generect MCP server: company search and enrichment, work emails found from a first name, a last name and a company domain, and email verification for AI agents. Counting companies and short company rows are free; a company record or a work email is paid only when it is found. People search and profiles are available to accounts with people data access.",

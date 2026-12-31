@@ -77,7 +77,13 @@ const api = (async (url: string, init: any = {}) => {
   const id = `req-${owners.size + 1}`;
   owners.set(id, guest ? `guest:${guest}` : key);
   return json(200, {
-    data: { request_id: id, status: 'ok', companies: [{ id: '1', name: 'Ovens' }], has_more: true, filters: {} },
+    data: {
+      request_id: id,
+      status: 'ok',
+      companies: [{ id: '1', name: 'Ovens' }],
+      has_more: Boolean(guest),
+      filters: {},
+    },
     meta,
   });
 }) as unknown as typeof fetch;
@@ -209,6 +215,20 @@ for (const [era, mode] of [
     await client.close();
   });
 }
+
+test('2026-07-28: a call reads one page for a guest, and the next one goes on with the same search and session', async () => {
+  const client = await connect({ mode: MODERN });
+  const { guest, next_page_args } = (await search(client, { matches: 10 })).structuredContent;
+  assert.equal(guest.searches_left, 2);
+  assert.deepEqual(next_page_args, { search_id: 'req-1', matches: 9, session: guest.session });
+  const more = (await client.callTool({ name: TOOL, arguments: next_page_args })) as any;
+  assert.equal(more.structuredContent.guest.searches_left, 1);
+  assert.deepEqual(
+    searches().map(call => [call.path, call.body.more_of]),
+    [undefined, 'req-1'].map(id => [`${SEARCH}guest/${guest.session}/`, id]),
+  );
+  await client.close();
+});
 
 test('2026-07-28: without the session the searches are other conversations of the same person', async () => {
   const client = await connect({ mode: MODERN });

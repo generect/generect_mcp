@@ -136,7 +136,7 @@ The views follow the host's theme (light and dark), fonts and layout, and work o
 | Tool | What it does |
 |------|--------------|
 | `count_companies` | How many companies match an ICP (industry, size, location, type), and what the next step costs at your rates. |
-| `search_companies` | Companies matching an ICP. Free with the default thin rows (database mode, daily quota). |
+| `search_companies` | Companies matching an ICP. Free with the default thin rows (database mode, daily quota). For accounts with people data access; every other account searches with `ai_company_search`. |
 | `get_balance` | Plan credits, balance, your price for each operation, and optionally spend by operation or by token. |
 | `get_bulk_job` | Poll a bulk job (the work was billed at submit time); waits up to `wait_seconds` (default 20) while it runs. |
 | `list_webhooks`, `create_webhook`, `update_webhook`, `delete_webhook`, `test_webhook` | Manage the webhook endpoints that receive bulk-job completion events. |
@@ -146,7 +146,7 @@ The views follow the host's theme (light and dark), fonts and layout, and work o
 
 | Tool | Billed |
 |------|--------|
-| `ai_company_search` | per company that matches, in the [credits of your plan](https://generect.com/pricing); a company that does not match, or whose website does not say, is free |
+| `ai_company_search` | per company that matches, in the [credits of your plan](https://generect.com/pricing); a company that does not match, or whose website does not say, is free, and so is a list without the website check (`check_websites: false`) |
 | `search_companies` with `detail: "full"`, in realtime mode and once the free quota is used up | per returned row |
 | `enrich_company` | per record found: domain, website, industry, headcount, HQ |
 | `generate_email` | per valid email found; takes a first name, a last name and the company domain |
@@ -158,14 +158,20 @@ Prices depend on your account tier: `get_balance` returns yours, and every respo
 ### A budget-safe flow
 
 ```
-count_companies (free)  →  search_companies, thin rows (free)  →  enrich_company on the ones you keep (per record found)
-                                                                →  generate_email with first name, last name, domain (per valid email)
-                                                                →  validate_email for addresses you already have (per address)
+ai_company_search (credits, per company that matches)  →  generate_email with first name, last name, domain (per valid email)
+                                                       →  enrich_company for the whole record (per record found)
+                                                       →  validate_email for addresses you already have (per address)
 ```
+
+### How many companies, and "give me more"
+
+`ai_company_search` takes `matches`: how many companies that fit are wanted, 10 by default. It checks websites until it has so many, until there are no more companies to check, or for about 50 seconds, and `message` says which, and how many were checked. One answer holds up to 50.
+
+`next_page_args` goes on with the same search: `{ "search_id": "…", "matches": 200 }`. The request and its filters are not sent again, and a company the search has shown does not come back. A plan has a limit of matches in one search, and the answer says when it is reached.
 
 ### Which tools an account sees
 
-The server asks the Generect API once per key what the account has access to (`GET /api/auth/users/me/`, free, cached for 5 minutes) and lists the tools that fit it. An account without people data access, which is every new account, sees the company, email and account tools only, without the realtime mode described below.
+The server asks the Generect API once per key what the account has access to (`GET /api/auth/users/me/`, free, cached for 5 minutes) and lists the tools that fit it. An account without people data access, which is every new account, sees the company, email and account tools only, without the realtime mode described below. Its company search is `ai_company_search`: `search_companies` is not listed to it, and exact filters go into `filters` of the same tool.
 
 - A call the account has no access to is refused by the API with HTTP 403 before anything is looked up or charged. The tool result carries the API's message and what the account can do instead.
 - When the API cannot be asked (a timeout, an error), the server does not shorten the list. The API still refuses such calls on its own.
@@ -191,7 +197,9 @@ Search and enrich run against the Generect database (sub-second, free counts) or
 
 ### Filter vocabularies
 
-`company_industries` accepts unknown values silently and returns zero results, which reads like "there are no such companies". The server therefore checks values before sending anything: unknown industries, headcount buckets and company types are refused locally with the closest valid names, and mis-cased values are corrected. `allow_unlisted_values: true` overrides the check.
+`company_industries` accepts unknown values silently and returns zero results, which reads like "there are no such companies". The server therefore checks values before sending anything: unknown industries, headcount buckets and company types are refused locally with the closest valid names, and mis-cased values are corrected. The one exception is an industry in a database search or count of companies, described below. `allow_unlisted_values: true` overrides the check.
+
+In `search_companies` and `count_companies` an unlisted industry or location ("Medical Device", "Praha", "Los Angeles, United States") goes to the database, which may read it as the one it stands for; `note` or `advice` then says so. A name it does not read is refused, with the closest names when there are any, and nothing is charged. `mode: "realtime"` takes listed names only.
 
 The full vocabularies are exposed as resources:
 

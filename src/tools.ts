@@ -32,7 +32,8 @@ import {
 import { installAccountView } from './account-view.js';
 import { GUEST_TOOL, type GuestCaller } from './guest.js';
 import { accountMoney, accountPrices, isSearchPlan, planCredits } from './account-money.js';
-import { AI_SEARCH_DESCRIPTION } from './leads-off-texts.js';
+import { AI_SEARCH_DESCRIPTION, AI_SEARCH_NEXT_STEP } from './leads-off-texts.js';
+import { ANSWER_HOLDS, findMatches, nextPage, said, type Found } from './find-matches.js';
 import {
   checkVocabulary,
   applyCanonicalizations,
@@ -320,7 +321,7 @@ function apiMessage(body: any): string | null {
 
 /** What an account without people data can do instead (403 leads_off, api_parser PRO-2499). */
 const LEADS_OFF_STEP =
-  'Nothing was charged. This account has no people data: people search and people profiles are not available, so repeating this call returns the same refusal. What it can do: search and count companies (search_companies, count_companies), enrich a company by domain or name (enrich_company), find a work email with generate_email from first_name, last_name and the company domain, and verify addresses with validate_email.';
+  'Nothing was charged. This account has no people data: people search and people profiles are not available, so repeating this call returns the same refusal. What it can do: search companies and count them (count_companies), enrich a company by domain or name (enrich_company), find a work email with generate_email from first_name, last_name and the company domain, and verify addresses with validate_email.';
 
 /** What a "Probably valid" address is, said beside one. */
 const PROBABLY_VALID_NOTE =
@@ -428,17 +429,46 @@ const V1 = '/api/v1';
 // 2026-09-04: "Fintech" -> 0 rows, $0, no error). Checking locally turns that
 // into the correct spelling before anything is sent or billed.
 function gateVocabulary(args: any, ...filterObjects: Array<Record<string, unknown> | undefined | null>) {
+  return gate(args, filterObjects, false);
+}
+
+/**
+ * The same for a company search. The database reads an industry written another way than LinkedIn does ("Medical
+ * Device") and answers one it does not know with the three closest names (PVP-50), so these are `asked` there
+ * instead of refused here. The live search takes listed names only.
+ */
+function gateCompanyVocabulary(args: any, body: Record<string, unknown>) {
+  return gate(args, [body], (args?.mode ?? 'auto') !== 'realtime');
+}
+
+function gate(
+  args: any,
+  filterObjects: Array<Record<string, unknown> | undefined | null>,
+  apiReadsIndustries: boolean,
+) {
   const problems = filterObjects.flatMap(f => checkVocabulary(f ?? null));
   const override = args?.allow_unlisted_values === true;
-  const blocking = override ? [] : problems.filter(p => p.severity === 'blocking');
-  const warnings = problems.filter(p => !blocking.includes(p));
+  const unknown = override ? [] : problems.filter(p => p.severity === 'blocking');
+  const asked = apiReadsIndustries ? unknown.filter(p => /industries$/.test(p.field)) : [];
+  const blocking = unknown.filter(p => !asked.includes(p));
+  const warnings = problems.filter(p => !unknown.includes(p));
   // A value that is right but spelled differently is fixed rather than reported:
   // matching is exact, so "software development" would otherwise return zero.
   let corrected = 0;
   if (blocking.length === 0) {
     for (const filters of filterObjects) corrected += applyCanonicalizations(filters, warnings);
   }
-  return { problems, blocking, warnings, corrected };
+  return { problems, blocking, asked, warnings, corrected };
+}
+
+/** The API refused an industry it was `asked` and named none like it, as it did before PVP-50 and the live search does. */
+function refusedWithoutHints(err: any, asked: VocabularyProblem[]) {
+  if (asked.length === 0 || err?.status !== 400) return null;
+  const said = [err?.detail?.industries, err?.detail?.exclude_industries].flat().map(String);
+  const unknown = said.filter(message => /does not exist/.test(message));
+  return unknown.length > 0 && !unknown.some(message => /Closest names:/.test(message))
+    ? vocabularyBlocked(asked)
+    : null;
 }
 
 function vocabularyBlocked(blocking: VocabularyProblem[]) {
@@ -486,11 +516,12 @@ function spendCeiling(book: PriceBook, op: Operation, units: number, args: any) 
 // A realtime lookup takes 5-60s and a default MCP client gives up at 60. A
 // heartbeat keeps the client from cancelling work the account is already
 // paying for. No-op unless the caller asked for progress.
-async function withProgress<T>(ctx: any, label: string, work: () => Promise<T>): Promise<T> {
+async function withProgress<T>(ctx: any, label: string, work: (say: (text: string) => void) => Promise<T>): Promise<T> {
   const token = progressToken(ctx);
   const notify = notifier(ctx);
-  if (token === undefined || !notify) return work();
+  if (token === undefined || !notify) return work(() => {});
   let ticks = 0;
+  let said = 'still running';
   const send = (message: string) =>
     notify({
       method: 'notifications/progress',
@@ -499,10 +530,12 @@ async function withProgress<T>(ctx: any, label: string, work: () => Promise<T>):
   await send(`${label}: started`);
   const timer = setInterval(() => {
     ticks += 1;
-    void send(`${label}: still running (${ticks * 5}s)`);
+    void send(`${label}: ${said} (${ticks * 5}s)`);
   }, 5000);
   try {
-    return await work();
+    return await work(text => {
+      said = text;
+    });
   } finally {
     clearInterval(timer);
   }
@@ -546,11 +579,13 @@ function unsupportedFilters(detail: unknown): string[] {
 // API response above.
 const REALTIME_ONLY_NOTE = '. Realtime only: using it forces the pricier live mode.';
 
-function modeParam(what: string) {
+const LISTED_NAMES_ONLY = ' "realtime" takes only listed names of industries and locations.';
+
+function modeParam(what: string, more = '') {
   return z
     .enum(['auto', 'database', 'realtime'])
     .describe(
-      `Data mode. "database" = Generect's own index: sub-second, free counts, free thin rows (see detail) or cheaper full rows; it accepts a subset of the filters today and names any it rejects. "realtime" = a real-time lookup, 5 to 60 seconds, billed per row, accepts every realtime filter. "auto" (default) tries database first and escalates to realtime only if a filter you passed is rejected there (the escalation is reported, and is refused above the per-call spend ceiling). Pick "database" explicitly when ${what} and cost matters more than freshness.`,
+      `Data mode. "database" = Generect's own index: sub-second, free counts, free thin rows (see detail) or cheaper full rows; it accepts a subset of the filters today and names any it rejects. "realtime" = a real-time lookup, 5 to 60 seconds, billed per row, accepts every realtime filter. "auto" (default) tries database first and escalates to realtime only if a filter you passed is rejected there (the escalation is reported, and is refused above the per-call spend ceiling). Pick "database" explicitly when ${what} and cost matters more than freshness.${more}`,
     )
     .optional();
 }
@@ -993,9 +1028,48 @@ function compactCompany(company: any) {
 const GUEST_SEARCH_TAIL =
   ' No account, key or payment is needed for the free searches of the day. Every call is one search, the next page too. `guest` in the answer says how many are left and holds `sign_in_url`: once the person signs in there and approves, this conversation goes on with their account.';
 
-// ai_company_search: the API checks at most 25 companies in a call.
-const MAX_DESCRIBED = 25;
-const DEFAULT_DESCRIBED = 10;
+// ai_company_search: matches wanted, companies in a list without the check, and unsure ones beside the matches.
+const MAX_MATCHES = 1000;
+const DEFAULT_MATCHES = 10;
+const MAX_LISTED = 100;
+const MAX_UNSURE = 15;
+
+/** How the request was read, as the API says it. */
+function readAs(data: any) {
+  return {
+    status: data.status,
+    filters: data.filters,
+    ...(data.not_applied?.length ? { not_applied: data.not_applied } : {}),
+    ...(data.warnings?.length ? { warnings: data.warnings } : {}),
+  };
+}
+
+/** Why some companies came back without a verdict: the check did not answer, a website did not open in time, or the
+ *  API stopped reading. */
+function notChecked({ stop, error, rows }: Found): { not_checked?: string } {
+  const some = (which: typeof rows, why: string) =>
+    which.length ? [`${which.length} of ${rows.length} companies were not checked: ${why}.`] : [];
+  // 404: the API has the search and not the check yet
+  const said = stop === 'unchecked' && typeof error?.detail === 'string' && error.status !== 404;
+  const stopped = rows.filter(row => row.check?.stopped);
+  const why = [
+    ...some(
+      rows.filter(row => !row.check),
+      said
+        ? error.detail.replace(/\.$/, '')
+        : stop === 'unchecked'
+          ? 'their websites could not be read'
+          : 'their websites did not open in time',
+    ),
+    ...some(
+      stopped,
+      stopped.some(row => row.check.stopped === 'credits')
+        ? 'the account has no credits left this month'
+        : "the plan's limit of matches in one search is reached",
+    ),
+  ];
+  return why.length ? { not_checked: why.join(' ') } : {};
+}
 
 /** A company with what its website said about the description; `check` is absent when it was not checked. */
 function describedCompany(company: any, check: any) {
@@ -1037,16 +1111,6 @@ function chargedBy(...answers: any[]) {
       ? `${credits.reduce((sum, amount) => sum + amount, 0)} credits of the plan, as the API reports for the website check`
       : 'as the API reports for the search and the website check',
   };
-}
-
-/** Why some companies came back without a verdict: the API stopped reading, and says so on the row. */
-function stoppedReading(rows: any[]): string | undefined {
-  const stopped = rows.filter(row => row?.stopped);
-  if (!stopped.length) return undefined;
-  const why = stopped.some(row => row.stopped === 'credits')
-    ? 'the account has no credits left this month'
-    : "the plan's limit of matches in one search is reached";
-  return `${stopped.length} of ${rows.length} companies were not checked: ${why}.`;
 }
 
 // Identity-only record from POST /profile/resolve/. Drops the two signed CDN
@@ -1200,7 +1264,7 @@ const COMPANY_FILTERS = {
   industries: z
     .array(z.string())
     .describe(
-      'Company industries. Must match Generect industry names exactly (e.g. "Software Development"); unknown names are rejected with HTTP 400.',
+      'Company industries as LinkedIn names them (e.g. "Software Development"). A name written another way may be read as the one it stands for, and the answer then says so; otherwise it is refused with the closest names, free.',
     )
     .optional(),
   exclude_industries: z.array(z.string()).describe('Industries to exclude.').optional(),
@@ -1219,7 +1283,7 @@ const COMPANY_FILTERS = {
   locations: z
     .array(z.string())
     .describe(
-      'HQ locations, as Generect lists places: a country, a state or region, or a city with its country ("Berlin, Germany"). A bare city name is refused with HTTP 400 "This location is not listed".',
+      'HQ locations: a country, a state or region, or a city with its state and country ("Austin, Texas, United States"). A place written another way ("Praha", a small misspelling) may be read as the one it stands for, and the answer then says so; otherwise, as for a name of several places ("Birmingham"), it is refused, free, with the closest names when there are any.',
     )
     .optional(),
   exclude_locations: z.array(z.string()).describe('HQ locations to exclude, written as in locations.').optional(),
@@ -1272,7 +1336,7 @@ const COMPANY_FILTERS = {
   allow_unlisted_values: z
     .boolean()
     .describe(
-      "Escape hatch. This server checks industry, headcount and company-type values against the LinkedIn vocabularies before anything is sent or billed. Set true only when you are sure a value is valid and this server's vocabulary is out of date.",
+      "Escape hatch. This server checks headcount and company-type values, and industries for the live search, against the LinkedIn vocabularies before anything is sent or billed. Set true only when you are sure a value is valid and this server's vocabulary is out of date.",
     )
     .optional(),
 };
@@ -1372,6 +1436,10 @@ export function registerTools(
       leadsOff => leadsOff === true,
       () => false,
     );
+  // Whether ai_company_search is the company search of the account: search_companies is not listed to it (PVP-96).
+  const descriptionSearch = createDescriptionSearchAccess(fetcher, apiBase);
+  const aiSearchOnly = async (authorization: string, noPeople: Promise<boolean>): Promise<boolean> =>
+    (await noPeople) && (await descriptionSearch.isOpen(authorization)) === true;
   const peopleDataFlag = (noPeople: boolean) => (noPeople ? { people_data: false } : {});
 
   // =========================================================================
@@ -1506,10 +1574,11 @@ export function registerTools(
     {
       ...COMPANY_FILTERS,
       ...LEGACY_COMPANY_SHAPE,
-      mode: modeParam('you only need a size estimate'),
+      mode: modeParam('you only need a size estimate', LISTED_NAMES_ONLY),
       timeout_ms: PAGING.timeout_ms,
     },
     async (args, extra) => {
+      let asked: VocabularyProblem[] = [];
       try {
         const Authorization = await resolveAuthHeader(extra);
         const headers = apiHeaders(Authorization);
@@ -1518,7 +1587,8 @@ export function registerTools(
         const dbUrl = `${apiBase}${V1}/search/database/companies/count/`;
         const rtUrl = `${apiBase}${V1}/search/realtime/companies/count/`;
 
-        const gate = gateVocabulary(args, body);
+        const gate = gateCompanyVocabulary(args, body);
+        asked = gate.asked;
         if (gate.blocking.length > 0) return vocabularyBlocked(gate.blocking);
         const warnings = gate.warnings.length > 0 ? gate.warnings : undefined;
         const noPeople = noPeopleData(Authorization);
@@ -1539,6 +1609,7 @@ export function registerTools(
             cost: receipt('count_realtime', data),
             next_step_estimate: estimateBlock(book, 'realtime', data?.data?.results_count, {
               people: !(await noPeople),
+              aiSearch: await aiSearchOnly(Authorization, noPeople),
             }),
             ...countAdvice(data, data?.data?.results_count ?? null),
           });
@@ -1556,7 +1627,10 @@ export function registerTools(
             results_count: count,
             mode: 'database',
             cost: receipt('count_database', data),
-            next_step_estimate: estimateBlock(book, 'database', count, { people: !(await noPeople) }),
+            next_step_estimate: estimateBlock(book, 'database', count, {
+              people: !(await noPeople),
+              aiSearch: await aiSearchOnly(Authorization, noPeople),
+            }),
             ...countAdvice(
               data,
               count,
@@ -1582,7 +1656,7 @@ export function registerTools(
           throw err;
         }
       } catch (err: unknown) {
-        return apiError(err);
+        return refusedWithoutHints(err, asked) ?? apiError(err);
       }
     },
   );
@@ -1779,19 +1853,21 @@ export function registerTools(
     {
       ...COMPANY_FILTERS,
       ...LEGACY_COMPANY_SHAPE,
-      mode: modeParam('freshness is not critical'),
+      mode: modeParam('freshness is not critical', LISTED_NAMES_ONLY),
       detail: detailParam('company'),
       compact: compactParam('company'),
       ...PAGING,
     },
     async (args, extra) => {
+      let asked: VocabularyProblem[] = [];
       try {
         const Authorization = await resolveAuthHeader(extra);
         const headers = apiHeaders(Authorization);
         const body = toFilters(args);
         const rows = clampLimit(body);
 
-        const gate = gateVocabulary(args, body);
+        const gate = gateCompanyVocabulary(args, body);
+        asked = gate.asked;
         if (gate.blocking.length > 0) return vocabularyBlocked(gate.blocking);
 
         const noPeople = await noPeopleData(Authorization);
@@ -1850,7 +1926,7 @@ export function registerTools(
           ...peopleDataFlag(noPeople),
         });
       } catch (err: unknown) {
-        return apiError(err);
+        return refusedWithoutHints(err, asked) ?? apiError(err);
       }
     },
   );
@@ -1859,27 +1935,49 @@ export function registerTools(
   loggedTool(
     registrar,
     'ai_company_search',
-    `${AI_SEARCH_DESCRIPTION} \`cost\` says what the call charged.` + (guest ? GUEST_SEARCH_TAIL : ''),
+    `${AI_SEARCH_DESCRIPTION} The answer is companies and never people: a request for people by role, at companies of any kind, is what search_leads finds. \`cost\` says what the call charged.` +
+      (guest ? GUEST_SEARCH_TAIL : ''),
     {
-      query: z.string().min(1).max(2000).describe('The companies wanted, in plain words.'),
-      limit_by: z
+      query: z
+        .string()
+        .min(1)
+        .max(2000)
+        .describe('The companies wanted, in plain words. Not needed with search_id.')
+        .optional(),
+      matches: z
         .number()
         .int()
         .min(1)
-        .max(MAX_DESCRIBED)
-        .describe(`Companies to return and check in this call (1 to ${MAX_DESCRIBED}, default ${DEFAULT_DESCRIBED}).`)
+        .max(MAX_MATCHES)
+        .describe(
+          `How many companies that fit are wanted (1 to ${MAX_MATCHES}, default ${DEFAULT_MATCHES}). One answer holds up to ${ANSWER_HOLDS}.`,
+        )
         .optional(),
-      offset_by: z.number().int().min(0).describe('Where the page starts; next_page_args carries it.').optional(),
+      search_id: z
+        .string()
+        .max(100)
+        .describe('The request_id of an earlier answer: brings the next companies of that search, without repeats.')
+        .optional(),
       filters: z
         .record(z.string(), z.unknown())
         .describe(
-          'Exact filters used as given instead of the ones read from the query: `filters` of an answer, changed.',
+          'Exact filters used as given instead of the ones read from the query: `filters` of an answer, changed. Lists: countries, locations (cities and regions), industries, headcounts ("51-200"), company_types, company_names, and exclude_countries, exclude_locations, exclude_industries; founded_year is {min, max}. Changed filters are a new search.',
         )
         .optional(),
       check_websites: z
         .boolean()
-        .describe('Whether each company is checked on its website. Default true; false is faster and has no verdicts.')
+        .describe(
+          `Whether each company is checked on its website. Default true; false is a quick list of up to ${MAX_LISTED} companies, without verdicts.`,
+        )
         .optional(),
+      limit_by: z
+        .number()
+        .int()
+        .min(1)
+        .max(MAX_LISTED)
+        .describe('DEPRECATED: matches. How many companies to return.')
+        .optional(),
+      offset_by: z.number().int().min(0).describe('DEPRECATED: search_id. Where a new search starts.').optional(),
       ...(guest?.sessionless
         ? {
             session: z
@@ -1891,91 +1989,134 @@ export function registerTools(
       timeout_ms: PAGING.timeout_ms,
     },
     async (args, extra) => {
+      const query = args?.query?.trim();
+      if (!query && !args?.search_id) {
+        return {
+          ...result({
+            error: 'Neither query nor search_id was given.',
+            next_step:
+              'Nothing was sent. query is the companies wanted, in plain words; search_id is the request_id of an earlier answer.',
+          }),
+          isError: true,
+        } as any;
+      }
       const visit = guest?.visit(args?.session, requestMeta(extra)?.['openai/subject']);
       try {
         const Authorization = visit?.authorization ?? (await resolveAuthHeader(extra));
         const headers = apiHeaders(Authorization);
-        const limit = args?.limit_by ?? DEFAULT_DESCRIBED;
-        const offset = args?.offset_by ?? 0;
-        const post = (path: string, body: unknown, more?: Record<string, string>) =>
-          callApi(
+        const wanted: number = args?.matches ?? args?.limit_by ?? DEFAULT_MATCHES;
+        const post = (path: string, body?: unknown) => {
+          // the search is the guest's; a check goes to the API as the account's
+          const own = path ? undefined : visit;
+          return callApi(
             fetcher,
-            `${apiBase}${DESCRIPTION_SEARCH_PATH}${path}`,
-            { method: 'POST', headers: { ...headers, ...more }, body: JSON.stringify(body) },
+            `${apiBase}${DESCRIPTION_SEARCH_PATH}${own?.path ?? ''}${path}`,
+            body === undefined
+              ? { headers }
+              : { method: 'POST', headers: { ...headers, ...own?.headers }, body: JSON.stringify(body) },
             timeoutOf(args),
           );
+        };
+        const session = visit?.session ? { session: visit.session } : {};
+        // Hosts keep the output schema with the tool list, and a field it does not know fails their check. Who sends
+        // one of the new parameters has the new list.
+        const counts = (found: Found) =>
+          args?.matches !== undefined || args?.search_id ? { matched: found.matched, checked: found.checked } : {};
 
-        return await withProgress(extra, 'ai_company_search', async () => {
-          const found = await post(
-            visit?.path ?? '',
-            {
-              query: args.query,
-              limit_by: limit,
-              offset_by: offset,
-              ...(args?.filters ? { filters: args.filters } : {}),
-            },
-            visit?.headers,
-          );
-          const data = found?.data ?? {};
-          const companies: any[] = Array.isArray(data.companies) ? data.companies : [];
-
-          // The companies are found by now: a check that fails leaves them without verdicts.
-          let checked: any = null;
-          let notChecked: string | undefined;
-          if (args?.check_websites !== false && companies.length > 0) {
-            try {
-              checked = await post(`${encodeURIComponent(data.request_id)}/check/`, {
-                company_ids: companies.map(company => company.id),
+        if (args?.check_websites === false) {
+          const size = Math.min(wanted, MAX_LISTED);
+          const listed = args?.search_id
+            ? await nextPage(post, args.search_id, size)
+            : await post('', {
+                query,
+                limit_by: size,
+                offset_by: args?.offset_by ?? 0,
+                ...(args?.filters ? { filters: args.filters } : {}),
               });
-            } catch (err: any) {
-              // 404: the API has the search and not the check yet.
-              notChecked =
-                typeof err?.detail === 'string' && err.status !== 404
-                  ? err.detail
-                  : 'The companies could not be checked on their websites.';
-            }
-          }
-          notChecked ??= stoppedReading(checked?.data ?? []);
-          const checks = new Map<string, any>((checked?.data ?? []).map((row: any) => [String(row.company_id), row]));
+          const data = listed?.data ?? {};
+          const companies: any[] = Array.isArray(data.companies) ? data.companies : [];
+          const searchId = args?.search_id ?? data.request_id;
           return result({
-            request_id: data.request_id,
-            status: data.status,
+            ...readAs(data),
+            request_id: searchId,
             ...(data.message ? { message: data.message } : {}),
-            ...(visit ? { guest: visit.receipt(found?.meta?.guest) } : {}),
+            ...(visit ? { guest: visit.receipt(listed?.meta?.guest) } : {}),
             returned: companies.length,
-            cost: chargedBy(found, checked),
-            companies: companies
-              .map(company => describedCompany(company, checks.get(String(company.id))))
-              .sort((a, b) => likelihood(b) - likelihood(a)),
-            filters: data.filters,
-            ...(data.not_applied?.length ? { not_applied: data.not_applied } : {}),
-            ...(data.warnings?.length ? { warnings: data.warnings } : {}),
-            ...(notChecked ? { not_checked: notChecked } : {}),
+            cost: chargedBy(listed),
+            companies: companies.map(company => describedCompany(company, undefined)),
             ...(data.has_more
-              ? {
-                  next_page_args: {
-                    query: args.query,
-                    limit_by: limit,
-                    offset_by: offset + limit,
-                    ...(args?.filters ? { filters: args.filters } : {}),
-                    ...(args?.check_websites === false ? { check_websites: false } : {}),
-                    ...(visit?.session ? { session: visit.session } : {}),
-                  },
-                }
+              ? { next_page_args: { search_id: searchId, matches: wanted, check_websites: false, ...session } }
+              : {}),
+          });
+        }
+
+        return await withProgress(extra, 'ai_company_search', async say => {
+          const found = await findMatches(
+            post,
+            { query, filters: args?.filters, offset: args?.offset_by, searchId: args?.search_id, want: wanted },
+            // every page is one of the free searches of the day, so a guest gets one in a call
+            { say, onlyOnePage: Boolean(visit?.path) },
+          );
+          const data = found.first ?? {};
+          const receipt = visit ? { guest: visit.receipt(found.answers[0]?.meta?.guest) } : {};
+          if (found.stop === 'declined') {
+            return result({
+              ...readAs(data),
+              request_id: found.searchId,
+              ...(data.message ? { message: data.message } : {}),
+              ...receipt,
+              returned: 0,
+              cost: chargedBy(...found.answers),
+              companies: [],
+            });
+          }
+          const described = found.rows
+            .map(({ company, check }) => describedCompany(company, check?.stopped ? undefined : check))
+            .sort((a, b) => likelihood(b) - likelihood(a));
+          // What does not fit is counted, not listed. The ones nobody read come last: the search will not bring them again.
+          const companies = [
+            ...described.filter(company => company.verdict === 'match'),
+            ...described.filter(company => company.verdict === 'unsure').slice(0, MAX_UNSURE),
+            ...described.filter(company => !('verdict' in company)),
+          ];
+          const missing = wanted - found.matched;
+          const goesOn = !['over', 'credits', 'limit'].includes(found.stop);
+          return result({
+            ...readAs(data),
+            request_id: found.searchId,
+            message: [data.message, said(found, wanted)].filter(Boolean).join(' ') || undefined,
+            ...receipt,
+            returned: companies.length,
+            ...counts(found),
+            cost: chargedBy(...found.answers),
+            companies,
+            ...notChecked(found),
+            ...(goesOn
+              ? { next_page_args: { search_id: found.searchId, matches: missing > 0 ? missing : wanted, ...session } }
               : {}),
           });
         });
       } catch (err: any) {
-        const refusal = visit?.refusal(err);
+        // a 404 with search_id is about that search
+        const refusal = err?.status === 404 && args?.search_id ? null : visit?.refusal(err);
         if (refusal) return { ...result(refusal), isError: true } as any;
-        // The API's 404 here is not "nothing found": the search is not open for this account.
+        // The API's 404 here is not "nothing found": the search is not open for this account, or it is not its own.
         if (err?.status === 404) {
           return {
-            ...result({
-              error: 'The company search by description is not available on this account.',
-              status: 404,
-              next_step: 'Nothing was charged. search_companies finds companies by industry, size, location and type.',
-            }),
+            ...result(
+              args?.search_id
+                ? {
+                    error: 'There is no such search on this account.',
+                    status: 404,
+                    next_step: 'Nothing was charged. A new search takes query instead of search_id.',
+                  }
+                : {
+                    error: 'The company search by description is not available on this account.',
+                    status: 404,
+                    next_step:
+                      'Nothing was charged. search_companies finds companies by industry, size, location and type.',
+                  },
+            ),
             isError: true,
           } as any;
         }
@@ -2864,7 +3005,6 @@ export function registerTools(
   // What each account lists (PRO-2526): one free users/me per credential, cached.
   // A credential that cannot be read, or an API that does not answer, keeps the
   // full list; the API refuses people calls on its own (403 leads_off).
-  const descriptionSearch = createDescriptionSearchAccess(fetcher, apiBase);
   const askFor = (ask: (authorization: string) => Promise<boolean | null>) => async (ctx: unknown) => {
     try {
       return await ask(await resolveAuthHeader(ctx));
@@ -2882,23 +3022,32 @@ export function registerTools(
 /**
  * Prices for the step after a count. `people: false` (an account without people data,
  * count_companies only) leaves out the preview price: that tool is not listed
- * for it.
+ * for it. `aiSearch` (its company search is ai_company_search): no prices of rows, the
+ * tool that sells them is not listed either.
  */
 function estimateBlock(
   book: PriceBook,
   mode: 'database' | 'realtime',
   count: unknown,
-  { people = true }: { people?: boolean } = {},
+  { people = true, aiSearch = false }: { people?: boolean; aiSearch?: boolean } = {},
 ) {
   const searchOp: Operation = mode === 'database' ? 'search_database' : 'search_realtime';
   const rows = [10, 25, 100];
   const total = typeof count === 'number' ? count : null;
+  const priced_at = !book.account_specific
+    ? 'published list prices'
+    : book.tiered && people
+      ? `your account tier ${book.tier ?? '?'}`
+      : 'your account prices';
+  if (aiSearch) {
+    return {
+      priced_at,
+      ai_company_search: AI_SEARCH_NEXT_STEP,
+      email_usd_per_valid_email: round(book.prices.email_find),
+    };
+  }
   return {
-    priced_at: !book.account_specific
-      ? 'published list prices'
-      : book.tiered && people
-        ? `your account tier ${book.tier ?? '?'}`
-        : 'your account prices',
+    priced_at,
     ...(mode === 'database'
       ? { thin_search: 'free: search with detail "thin" (the default) costs $0 up to a daily row quota' }
       : {}),
