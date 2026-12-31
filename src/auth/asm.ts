@@ -1,5 +1,6 @@
 import { Request, Response } from 'express';
 import { getOAuthBaseUrl, getKeyId } from './jwt.js';
+import { emaEnabled, ID_JAG_GRANT_PROFILE, JWT_BEARER_GRANT } from './ema.js';
 
 export interface AuthorizationServerMetadata {
   issuer: string;
@@ -15,6 +16,7 @@ export interface AuthorizationServerMetadata {
   token_endpoint_auth_methods_supported: string[];
   client_id_metadata_document_supported: boolean;
   subject_types_supported?: string[];
+  authorization_grant_profiles_supported?: string[];
 }
 
 export function getAuthorizationServerMetadata(): AuthorizationServerMetadata {
@@ -23,6 +25,11 @@ export function getAuthorizationServerMetadata(): AuthorizationServerMetadata {
   // Advertise only what is actually implemented and honored. Previously this
   // announced `openid` scope and `id_token` signing algs that are never issued,
   // which invites clients to attempt an OIDC flow this server does not support.
+  //
+  // Claude auto-connect (ema.ts): Claude shows the Auto-connect setup only to
+  // a server that lists the JWT bearer grant here; the profile is how the MCP
+  // extension's clients find ID-JAG support (draft §7.2).
+  const ema = emaEnabled();
   return {
     issuer: baseUrl,
     authorization_endpoint: `${baseUrl}/oauth/authorize`,
@@ -31,12 +38,15 @@ export function getAuthorizationServerMetadata(): AuthorizationServerMetadata {
     revocation_endpoint: `${baseUrl}/oauth/revoke`,
     jwks_uri: `${baseUrl}/.well-known/jwks.json`,
     response_types_supported: ['code'],
-    grant_types_supported: ['authorization_code', 'refresh_token'],
+    grant_types_supported: ema
+      ? ['authorization_code', 'refresh_token', JWT_BEARER_GRANT]
+      : ['authorization_code', 'refresh_token'],
     code_challenge_methods_supported: ['S256'],
     scopes_supported: ['generect:api'],
     token_endpoint_auth_methods_supported: ['none', 'client_secret_post'],
     client_id_metadata_document_supported: process.env.MCP_ENABLE_CIMD !== 'false',
     subject_types_supported: ['public'],
+    ...(ema ? { authorization_grant_profiles_supported: [ID_JAG_GRANT_PROFILE] } : {}),
   };
 }
 
