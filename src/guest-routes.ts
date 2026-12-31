@@ -19,6 +19,8 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 const HOUR_MS = 60 * 60 * 1000;
 const MAX_SESSIONS = 5_000;
 const LINKS_PER_HOUR = 60;
+/** Of one address. In a day it cannot open MAX_SESSIONS, which would close the conversations of all the others. */
+const REQUESTS_PER_HOUR = 200;
 
 interface Session {
   transport: NodeStreamableHTTPServerTransport;
@@ -85,6 +87,10 @@ export function guestRoutes({ desk, consentUrl, baseUrl, createServer }: GuestRo
   router.all(GUEST_PATH, (req: Request, res: Response, next: NextFunction) => {
     // A client that has a credential is served as at /mcp, by the routes after this one.
     if (req.headers.authorization) return next();
+    const address = desk.address(req.ip);
+    if (address && !rateLimitAllow(`guest:${address}`, REQUESTS_PER_HOUR, HOUR_MS)) {
+      return refuse(res, 429, `Too many requests. Try again in an hour, or connect to ${baseUrl}/mcp and sign in.`);
+    }
     serve(req, res).catch(next);
   });
 

@@ -351,6 +351,32 @@ test('who is one person: an address, an IPv6 network, a user of ChatGPT, a conve
   assert.ok(!desk.person('198.51.100.7', undefined, 'g1').includes('198'));
 });
 
+test('one address has 200 requests an hour, the addresses of Claude and ChatGPT and a caller with a key any number', async () => {
+  const send = async (ip: string, headers: Record<string, string> = {}) => {
+    const res = await realFetch(`${base}/companies`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-forwarded-for': ip, ...headers },
+      body: '{"jsonrpc":"2.0","id":1,"method":"tools/list"}',
+    });
+    return { status: res.status, body: await res.text() };
+  };
+  const many = async (count: number, ip: (n: number) => string) => {
+    const statuses = new Set<number>();
+    for (let n = 0; n < count; n++) statuses.add((await send(ip(n))).status);
+    return [...statuses];
+  };
+  assert.deepEqual(await many(200, () => '198.51.100.90'), [400]);
+  const refused = await send('198.51.100.90');
+  assert.equal(refused.status, 429);
+  assert.match(refused.body, /mcp\.example\/mcp/);
+  assert.notEqual((await send('198.51.100.90', { authorization: 'Bearer ann-key' })).status, 429);
+  assert.deepEqual(await many(1, () => '198.51.100.91'), [400]);
+  // an IPv6 network is one caller
+  assert.deepEqual(await many(200, n => `2001:db8:9:9::${n.toString(16)}`), [400]);
+  assert.equal((await send('2001:db8:9:9:ffff::1')).status, 429);
+  for (const shared of ['160.79.104.10', '203.0.113.4']) assert.deepEqual(await many(210, () => shared), [400]);
+});
+
 test('the ranges of ChatGPT that cannot be read leave the known ones', async () => {
   let answer = json(200, { prefixes: [{ ipv4Prefix: '203.0.113.0/28' }] });
   const desk = new GuestDesk({ key: OURS, apiBase: '', baseUrl: MCP_BASE, fetcher: (async () => answer) as any });

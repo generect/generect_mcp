@@ -60,6 +60,7 @@ At `/companies` an agent searches before its person has an account (PVP-91, `src
 - **How it works.** The server calls the API with the key of one account of ours and says who asks: the conversation (a UUID in the address) and the person behind it (`X-Generect-Person`, an HMAC of the IP address; behind Claude and ChatGPT, where one address serves everybody, of the host's user id or the conversation). The API gives a person a few searches a day and then answers `429 guest_limit`.
 - **Signing in.** Every answer has `guest.sign_in_url` (`/connect/<code>`). It opens the consent page (see [Brokered consent](#brokered-consent-which-product-ui-approves-the-connection)). After the approval the searches of that conversation move to the account, and the conversation goes on with its key for up to 24 hours. A new conversation starts without the account; an agent that should stay signed in connects to `/mcp`.
 - **No 401 and no protected-resource metadata there**, on purpose: with either of them a host asks for a sign-in first.
+- **Requests of one address.** 200 an hour without a key, then `429`, so one caller cannot close the conversations of the others. Claude and ChatGPT, where one address serves everybody, are not counted.
 - **In memory.** Conversations and links live in the process. After a restart a link stops working and the next answer has a new one.
 
 | Var | Effect |

@@ -164,20 +164,22 @@ export class GuestDesk {
    * serves everybody: there it is the host's own id of its user, else the conversation.
    */
   person(ip: string | undefined, subject: unknown, guestId: string): string {
-    let who = guestId;
-    if (ip && ipaddr.isValid(ip)) {
-      const address = ipaddr.process(ip);
-      if (!this.shared.some(([net, bits]) => net.kind() === address.kind() && address.match(net as any, bits))) {
-        // An IPv6 network is one household, and it can take a new address for every call.
-        who =
-          address.kind() === 'ipv6'
-            ? (address as ipaddr.IPv6).parts.slice(0, 4).join(':')
-            : address.toNormalizedString();
-      } else if (typeof subject === 'string' && subject) {
-        who = `subject:${subject}`;
-      }
+    let who = this.address(ip) ?? guestId;
+    if (who === guestId && ip && ipaddr.isValid(ip) && typeof subject === 'string' && subject) {
+      who = `subject:${subject}`;
     }
     return createHmac('sha256', this.options.key).update(who).digest('hex').slice(0, 32);
+  }
+
+  /** The address as one caller; null when it is not known, or serves everybody (Claude, ChatGPT). */
+  address(ip: string | undefined): string | null {
+    if (!ip || !ipaddr.isValid(ip)) return null;
+    const address = ipaddr.process(ip);
+    if (this.shared.some(([net, bits]) => net.kind() === address.kind() && address.match(net as any, bits))) return null;
+    // An IPv6 network is one household, and it can take a new address for every call.
+    return address.kind() === 'ipv6'
+      ? (address as ipaddr.IPv6).parts.slice(0, 4).join(':')
+      : address.toNormalizedString();
   }
 
   /** Learns where ChatGPT calls from. Until then its users share the few searches of one person. */
