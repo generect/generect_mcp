@@ -186,7 +186,8 @@ for (const [era, mode] of [
       assert.equal(out.status, 403);
       assert.equal(out.code, 'leads_off');
       assert.equal(out.message, LEADS_OFF_MESSAGE);
-      assert.match(out.next_step, /search_companies/);
+      // the search it names is the one listed to the account, whichever that is (PVP-96)
+      assert.match(out.next_step, /search companies and count them/);
       assert.match(out.next_step, /generate_email from first_name, last_name and the company domain/);
       assert.equal(out.cost.amount_charged_usd, 0);
 

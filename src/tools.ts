@@ -31,7 +31,7 @@ import {
 } from './access.js';
 import { installAccountView } from './account-view.js';
 import { accountMoney, accountPrices, isSearchPlan, planCredits } from './account-money.js';
-import { AI_SEARCH_DESCRIPTION } from './leads-off-texts.js';
+import { AI_SEARCH_DESCRIPTION, AI_SEARCH_NEXT_STEP } from './leads-off-texts.js';
 import {
   checkVocabulary,
   applyCanonicalizations,
@@ -315,7 +315,7 @@ function apiMessage(body: any): string | null {
 
 /** What an account without people data can do instead (403 leads_off, api_parser PRO-2499). */
 const LEADS_OFF_STEP =
-  'Nothing was charged. This account has no people data: people search and people profiles are not available, so repeating this call returns the same refusal. What it can do: search and count companies (search_companies, count_companies), enrich a company by domain or name (enrich_company), find a work email with generate_email from first_name, last_name and the company domain, and verify addresses with validate_email.';
+  'Nothing was charged. This account has no people data: people search and people profiles are not available, so repeating this call returns the same refusal. What it can do: search companies and count them (count_companies), enrich a company by domain or name (enrich_company), find a work email with generate_email from first_name, last_name and the company domain, and verify addresses with validate_email.';
 
 /** What a "Probably valid" address is, said beside one. */
 const PROBABLY_VALID_NOTE =
@@ -1387,6 +1387,10 @@ export function registerTools(server: McpServer, fetcher: Fetcher, apiBase: stri
       leadsOff => leadsOff === true,
       () => false,
     );
+  // Whether ai_company_search is the company search of the account: search_companies is not listed to it (PVP-96).
+  const descriptionSearch = createDescriptionSearchAccess(fetcher, apiBase);
+  const aiSearchOnly = async (authorization: string, noPeople: Promise<boolean>): Promise<boolean> =>
+    (await noPeople) && (await descriptionSearch.isOpen(authorization)) === true;
   const peopleDataFlag = (noPeople: boolean) => (noPeople ? { people_data: false } : {});
 
   // =========================================================================
@@ -1556,6 +1560,7 @@ export function registerTools(server: McpServer, fetcher: Fetcher, apiBase: stri
             cost: receipt('count_realtime', data),
             next_step_estimate: estimateBlock(book, 'realtime', data?.data?.results_count, {
               people: !(await noPeople),
+              aiSearch: await aiSearchOnly(Authorization, noPeople),
             }),
             ...countAdvice(data, data?.data?.results_count ?? null),
           });
@@ -1573,7 +1578,10 @@ export function registerTools(server: McpServer, fetcher: Fetcher, apiBase: stri
             results_count: count,
             mode: 'database',
             cost: receipt('count_database', data),
-            next_step_estimate: estimateBlock(book, 'database', count, { people: !(await noPeople) }),
+            next_step_estimate: estimateBlock(book, 'database', count, {
+              people: !(await noPeople),
+              aiSearch: await aiSearchOnly(Authorization, noPeople),
+            }),
             ...countAdvice(
               data,
               count,
@@ -1878,7 +1886,7 @@ export function registerTools(server: McpServer, fetcher: Fetcher, apiBase: stri
   loggedTool(
     registrar,
     'ai_company_search',
-    `${AI_SEARCH_DESCRIPTION} \`cost\` says what the call charged.`,
+    `${AI_SEARCH_DESCRIPTION} The answer is companies and never people: a request for people by role, at companies of any kind, is what search_leads finds. \`cost\` says what the call charged.`,
     {
       query: z.string().min(1).max(2000).describe('The companies wanted, in plain words.'),
       limit_by: z
@@ -1892,7 +1900,7 @@ export function registerTools(server: McpServer, fetcher: Fetcher, apiBase: stri
       filters: z
         .record(z.string(), z.unknown())
         .describe(
-          'Exact filters used as given instead of the ones read from the query: `filters` of an answer, changed.',
+          'Exact filters used as given instead of the ones read from the query: `filters` of an answer, changed. Lists: countries, locations (cities and regions), industries, headcounts ("51-200"), company_types, company_names, and exclude_countries, exclude_locations, exclude_industries; founded_year is {min, max}.',
         )
         .optional(),
       check_websites: z
@@ -2864,7 +2872,6 @@ export function registerTools(server: McpServer, fetcher: Fetcher, apiBase: stri
   // What each account lists (PRO-2526): one free users/me per credential, cached.
   // A credential that cannot be read, or an API that does not answer, keeps the
   // full list; the API refuses people calls on its own (403 leads_off).
-  const descriptionSearch = createDescriptionSearchAccess(fetcher, apiBase);
   const askFor = (ask: (authorization: string) => Promise<boolean | null>) => async (ctx: unknown) => {
     try {
       return await ask(await resolveAuthHeader(ctx));
@@ -2882,23 +2889,32 @@ export function registerTools(server: McpServer, fetcher: Fetcher, apiBase: stri
 /**
  * Prices for the step after a count. `people: false` (an account without people data,
  * count_companies only) leaves out the preview price: that tool is not listed
- * for it.
+ * for it. `aiSearch` (its company search is ai_company_search): no prices of rows, the
+ * tool that sells them is not listed either.
  */
 function estimateBlock(
   book: PriceBook,
   mode: 'database' | 'realtime',
   count: unknown,
-  { people = true }: { people?: boolean } = {},
+  { people = true, aiSearch = false }: { people?: boolean; aiSearch?: boolean } = {},
 ) {
   const searchOp: Operation = mode === 'database' ? 'search_database' : 'search_realtime';
   const rows = [10, 25, 100];
   const total = typeof count === 'number' ? count : null;
+  const priced_at = !book.account_specific
+    ? 'published list prices'
+    : book.tiered && people
+      ? `your account tier ${book.tier ?? '?'}`
+      : 'your account prices';
+  if (aiSearch) {
+    return {
+      priced_at,
+      ai_company_search: AI_SEARCH_NEXT_STEP,
+      email_usd_per_valid_email: round(book.prices.email_find),
+    };
+  }
   return {
-    priced_at: !book.account_specific
-      ? 'published list prices'
-      : book.tiered && people
-        ? `your account tier ${book.tier ?? '?'}`
-        : 'your account prices',
+    priced_at,
     ...(mode === 'database'
       ? { thin_search: 'free: search with detail "thin" (the default) costs $0 up to a daily row quota' }
       : {}),

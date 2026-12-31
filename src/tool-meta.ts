@@ -318,13 +318,15 @@ export const TOOL_META: Record<string, ToolMeta> = {
 /** Registration order for tools/list — free pre-flight first, priciest last. */
 export const TOOL_ORDER: readonly string[] = [
   'count_leads',
+  // Listed only to accounts that have it. Before the other company tools, so that a request for companies in words finds
+  // it first, and after count_leads, so that a request for people does not (PVP-96, measured: docs/OPERATIONS.md).
+  'ai_company_search',
   'count_companies',
   'get_balance',
   'health',
   'preview_leads',
   'search_leads',
   'search_companies',
-  'ai_company_search',
   'normalize_profile_url',
   'enrich_lead',
   'enrich_company',

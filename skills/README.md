@@ -8,8 +8,9 @@ same one: search before counting.
 ## generect-lead-workflows
 
 Budget-safe company and email work: free market sizing with `count_companies`,
-free thin rows from `search_companies`, `enrich_company` only for the companies the
-user keeps, work emails from first name, last name and company domain with
+companies by a request in plain words with `ai_company_search`, free thin rows from
+`search_companies` where it is listed, `enrich_company` only for the companies the user
+keeps, work emails from first name, last name and company domain with
 `generate_email`, verification with `validate_email`, bulk `email_find` and
 `enrich_companies` jobs, and spend reporting. The name is kept so existing installs
 and the command below keep working.
