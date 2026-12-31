@@ -234,6 +234,9 @@ export const TOOL_META: Record<string, ToolMeta> = {
     outputSchema: {
       ...COMMON,
       request_id: z.string().optional(),
+      // Only for who sends matches or search_id (src/tools.ts): a cached list does not know them.
+      matched: z.number().optional(),
+      checked: z.number().optional(),
       // ok | degraded (less precise) | declined (not a company search, see message)
       status: z.string().optional(),
       message: z.string().optional(),

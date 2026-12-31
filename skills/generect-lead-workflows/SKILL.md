@@ -89,13 +89,15 @@ pick exact values. Trust the closest names of an answer, `blocked_by_vocabulary`
 
 Task: *"find 20 coffee roasters in Texas that sell to offices"*.
 
-1. `ai_company_search` with the request as `query`, in the same words. Do not turn it into
-   an industry yourself. `filters` in the answer shows how it was read; if something was
+1. `ai_company_search` with the request as `query`, in the same words, and `matches: 20`: how
+   many companies that fit are wanted. Do not turn the request into an industry yourself. `filters` in the answer shows how it was read; if something was
    read wrong, call again with those filters corrected.
 2. Keep the companies with `verdict: "match"`. Show the name, the website and `quote`, the
    sentence of the website that says they fit.
-3. Not enough matches: call again with `next_page_args`. Stop when there is no next page or
-   two pages in a row bring no match.
+3. Fewer matches than were asked for, or the user wants more: call again with
+   `next_page_args`. It goes on with the same search by its number (`search_id`) and brings no
+   company twice, so never page by hand or compare lists. `message` says how many companies
+   were checked. When there are no more, ask the user before you try a wider request.
 4. Report the `unsure` ones apart, and what `cost` of each answer says was charged.
 
 ## Flow 1b: size and list by exact filters, when `search_companies` is listed

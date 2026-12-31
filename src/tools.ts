@@ -32,6 +32,7 @@ import {
 import { installAccountView } from './account-view.js';
 import { accountMoney, accountPrices, isSearchPlan, planCredits } from './account-money.js';
 import { AI_SEARCH_DESCRIPTION, AI_SEARCH_NEXT_STEP } from './leads-off-texts.js';
+import { ANSWER_HOLDS, findMatches, nextPage, said, type Found } from './find-matches.js';
 import {
   checkVocabulary,
   applyCanonicalizations,
@@ -510,11 +511,12 @@ function spendCeiling(book: PriceBook, op: Operation, units: number, args: any) 
 // A realtime lookup takes 5-60s and a default MCP client gives up at 60. A
 // heartbeat keeps the client from cancelling work the account is already
 // paying for. No-op unless the caller asked for progress.
-async function withProgress<T>(ctx: any, label: string, work: () => Promise<T>): Promise<T> {
+async function withProgress<T>(ctx: any, label: string, work: (say: (text: string) => void) => Promise<T>): Promise<T> {
   const token = progressToken(ctx);
   const notify = notifier(ctx);
-  if (token === undefined || !notify) return work();
+  if (token === undefined || !notify) return work(() => {});
   let ticks = 0;
+  let said = 'still running';
   const send = (message: string) =>
     notify({
       method: 'notifications/progress',
@@ -523,10 +525,12 @@ async function withProgress<T>(ctx: any, label: string, work: () => Promise<T>):
   await send(`${label}: started`);
   const timer = setInterval(() => {
     ticks += 1;
-    void send(`${label}: still running (${ticks * 5}s)`);
+    void send(`${label}: ${said} (${ticks * 5}s)`);
   }, 5000);
   try {
-    return await work();
+    return await work(text => {
+      said = text;
+    });
   } finally {
     clearInterval(timer);
   }
@@ -1015,9 +1019,48 @@ function compactCompany(company: any) {
   };
 }
 
-// ai_company_search: the API checks at most 25 companies in a call.
-const MAX_DESCRIBED = 25;
-const DEFAULT_DESCRIBED = 10;
+// ai_company_search: matches wanted, companies in a list without the check, and unsure ones beside the matches.
+const MAX_MATCHES = 1000;
+const DEFAULT_MATCHES = 10;
+const MAX_LISTED = 100;
+const MAX_UNSURE = 15;
+
+/** How the request was read, as the API says it. */
+function readAs(data: any) {
+  return {
+    status: data.status,
+    filters: data.filters,
+    ...(data.not_applied?.length ? { not_applied: data.not_applied } : {}),
+    ...(data.warnings?.length ? { warnings: data.warnings } : {}),
+  };
+}
+
+/** Why some companies came back without a verdict: the check did not answer, a website did not open in time, or the
+ *  API stopped reading. */
+function notChecked({ stop, error, rows }: Found): { not_checked?: string } {
+  const some = (which: typeof rows, why: string) =>
+    which.length ? [`${which.length} of ${rows.length} companies were not checked: ${why}.`] : [];
+  // 404: the API has the search and not the check yet
+  const said = stop === 'unchecked' && typeof error?.detail === 'string' && error.status !== 404;
+  const stopped = rows.filter(row => row.check?.stopped);
+  const why = [
+    ...some(
+      rows.filter(row => !row.check),
+      said
+        ? error.detail.replace(/\.$/, '')
+        : stop === 'unchecked'
+          ? 'their websites could not be read'
+          : 'their websites did not open in time',
+    ),
+    ...some(
+      stopped,
+      stopped.some(row => row.check.stopped === 'credits')
+        ? 'the account has no credits left this month'
+        : "the plan's limit of matches in one search is reached",
+    ),
+  ];
+  return why.length ? { not_checked: why.join(' ') } : {};
+}
 
 /** A company with what its website said about the description; `check` is absent when it was not checked. */
 function describedCompany(company: any, check: any) {
@@ -1059,16 +1102,6 @@ function chargedBy(...answers: any[]) {
       ? `${credits.reduce((sum, amount) => sum + amount, 0)} credits of the plan, as the API reports for the website check`
       : 'as the API reports for the search and the website check',
   };
-}
-
-/** Why some companies came back without a verdict: the API stopped reading, and says so on the row. */
-function stoppedReading(rows: any[]): string | undefined {
-  const stopped = rows.filter(row => row?.stopped);
-  if (!stopped.length) return undefined;
-  const why = stopped.some(row => row.stopped === 'credits')
-    ? 'the account has no credits left this month'
-    : "the plan's limit of matches in one search is reached";
-  return `${stopped.length} of ${rows.length} companies were not checked: ${why}.`;
 }
 
 // Identity-only record from POST /profile/resolve/. Drops the two signed CDN
@@ -1888,104 +1921,162 @@ export function registerTools(server: McpServer, fetcher: Fetcher, apiBase: stri
     'ai_company_search',
     `${AI_SEARCH_DESCRIPTION} The answer is companies and never people: a request for people by role, at companies of any kind, is what search_leads finds. \`cost\` says what the call charged.`,
     {
-      query: z.string().min(1).max(2000).describe('The companies wanted, in plain words.'),
-      limit_by: z
+      query: z
+        .string()
+        .min(1)
+        .max(2000)
+        .describe('The companies wanted, in plain words. Not needed with search_id.')
+        .optional(),
+      matches: z
         .number()
         .int()
         .min(1)
-        .max(MAX_DESCRIBED)
-        .describe(`Companies to return and check in this call (1 to ${MAX_DESCRIBED}, default ${DEFAULT_DESCRIBED}).`)
+        .max(MAX_MATCHES)
+        .describe(
+          `How many companies that fit are wanted (1 to ${MAX_MATCHES}, default ${DEFAULT_MATCHES}). One answer holds up to ${ANSWER_HOLDS}.`,
+        )
         .optional(),
-      offset_by: z.number().int().min(0).describe('Where the page starts; next_page_args carries it.').optional(),
+      search_id: z
+        .string()
+        .max(100)
+        .describe('The request_id of an earlier answer: brings the next companies of that search, without repeats.')
+        .optional(),
       filters: z
         .record(z.string(), z.unknown())
         .describe(
-          'Exact filters used as given instead of the ones read from the query: `filters` of an answer, changed. Lists: countries, locations (cities and regions), industries, headcounts ("51-200"), company_types, company_names, and exclude_countries, exclude_locations, exclude_industries; founded_year is {min, max}.',
+          'Exact filters used as given instead of the ones read from the query: `filters` of an answer, changed. Lists: countries, locations (cities and regions), industries, headcounts ("51-200"), company_types, company_names, and exclude_countries, exclude_locations, exclude_industries; founded_year is {min, max}. Changed filters are a new search.',
         )
         .optional(),
       check_websites: z
         .boolean()
-        .describe('Whether each company is checked on its website. Default true; false is faster and has no verdicts.')
+        .describe(
+          `Whether each company is checked on its website. Default true; false is a quick list of up to ${MAX_LISTED} companies, without verdicts.`,
+        )
         .optional(),
+      limit_by: z
+        .number()
+        .int()
+        .min(1)
+        .max(MAX_LISTED)
+        .describe('DEPRECATED: matches. How many companies to return.')
+        .optional(),
+      offset_by: z.number().int().min(0).describe('DEPRECATED: search_id. Where a new search starts.').optional(),
       timeout_ms: PAGING.timeout_ms,
     },
     async (args, extra) => {
+      const query = args?.query?.trim();
+      if (!query && !args?.search_id) {
+        return {
+          ...result({
+            error: 'Neither query nor search_id was given.',
+            next_step:
+              'Nothing was sent. query is the companies wanted, in plain words; search_id is the request_id of an earlier answer.',
+          }),
+          isError: true,
+        } as any;
+      }
       try {
         const Authorization = await resolveAuthHeader(extra);
         const headers = apiHeaders(Authorization);
-        const limit = args?.limit_by ?? DEFAULT_DESCRIBED;
-        const offset = args?.offset_by ?? 0;
-        const post = (path: string, body: unknown) =>
+        const wanted: number = args?.matches ?? args?.limit_by ?? DEFAULT_MATCHES;
+        const post = (path: string, body?: unknown) =>
           callApi(
             fetcher,
             `${apiBase}${DESCRIPTION_SEARCH_PATH}${path}`,
-            { method: 'POST', headers, body: JSON.stringify(body) },
+            body === undefined ? { headers } : { method: 'POST', headers, body: JSON.stringify(body) },
             timeoutOf(args),
           );
+        // Hosts keep the output schema with the tool list, and a field it does not know fails their check. Who sends
+        // one of the new parameters has the new list.
+        const counts = (found: Found) =>
+          args?.matches !== undefined || args?.search_id ? { matched: found.matched, checked: found.checked } : {};
 
-        return await withProgress(extra, 'ai_company_search', async () => {
-          const found = await post('', {
-            query: args.query,
-            limit_by: limit,
-            offset_by: offset,
-            ...(args?.filters ? { filters: args.filters } : {}),
-          });
-          const data = found?.data ?? {};
-          const companies: any[] = Array.isArray(data.companies) ? data.companies : [];
-
-          // The companies are found by now: a check that fails leaves them without verdicts.
-          let checked: any = null;
-          let notChecked: string | undefined;
-          if (args?.check_websites !== false && companies.length > 0) {
-            try {
-              checked = await post(`${encodeURIComponent(data.request_id)}/check/`, {
-                company_ids: companies.map(company => company.id),
+        if (args?.check_websites === false) {
+          const size = Math.min(wanted, MAX_LISTED);
+          const listed = args?.search_id
+            ? await nextPage(post, args.search_id, size)
+            : await post('', {
+                query,
+                limit_by: size,
+                offset_by: args?.offset_by ?? 0,
+                ...(args?.filters ? { filters: args.filters } : {}),
               });
-            } catch (err: any) {
-              // 404: the API has the search and not the check yet.
-              notChecked =
-                typeof err?.detail === 'string' && err.status !== 404
-                  ? err.detail
-                  : 'The companies could not be checked on their websites.';
-            }
-          }
-          notChecked ??= stoppedReading(checked?.data ?? []);
-          const checks = new Map<string, any>((checked?.data ?? []).map((row: any) => [String(row.company_id), row]));
+          const data = listed?.data ?? {};
+          const companies: any[] = Array.isArray(data.companies) ? data.companies : [];
+          const searchId = args?.search_id ?? data.request_id;
           return result({
-            request_id: data.request_id,
-            status: data.status,
+            ...readAs(data),
+            request_id: searchId,
             ...(data.message ? { message: data.message } : {}),
             returned: companies.length,
-            cost: chargedBy(found, checked),
-            companies: companies
-              .map(company => describedCompany(company, checks.get(String(company.id))))
-              .sort((a, b) => likelihood(b) - likelihood(a)),
-            filters: data.filters,
-            ...(data.not_applied?.length ? { not_applied: data.not_applied } : {}),
-            ...(data.warnings?.length ? { warnings: data.warnings } : {}),
-            ...(notChecked ? { not_checked: notChecked } : {}),
+            cost: chargedBy(listed),
+            companies: companies.map(company => describedCompany(company, undefined)),
             ...(data.has_more
-              ? {
-                  next_page_args: {
-                    query: args.query,
-                    limit_by: limit,
-                    offset_by: offset + limit,
-                    ...(args?.filters ? { filters: args.filters } : {}),
-                    ...(args?.check_websites === false ? { check_websites: false } : {}),
-                  },
-                }
+              ? { next_page_args: { search_id: searchId, matches: wanted, check_websites: false } }
+              : {}),
+          });
+        }
+
+        return await withProgress(extra, 'ai_company_search', async say => {
+          const found = await findMatches(
+            post,
+            { query, filters: args?.filters, offset: args?.offset_by, searchId: args?.search_id, want: wanted },
+            { say },
+          );
+          const data = found.first ?? {};
+          if (found.stop === 'declined') {
+            return result({
+              ...readAs(data),
+              request_id: found.searchId,
+              ...(data.message ? { message: data.message } : {}),
+              returned: 0,
+              cost: chargedBy(...found.answers),
+              companies: [],
+            });
+          }
+          const described = found.rows
+            .map(({ company, check }) => describedCompany(company, check?.stopped ? undefined : check))
+            .sort((a, b) => likelihood(b) - likelihood(a));
+          // What does not fit is counted, not listed. The ones nobody read come last: the search will not bring them again.
+          const companies = [
+            ...described.filter(company => company.verdict === 'match'),
+            ...described.filter(company => company.verdict === 'unsure').slice(0, MAX_UNSURE),
+            ...described.filter(company => !('verdict' in company)),
+          ];
+          const missing = wanted - found.matched;
+          const goesOn = !['over', 'credits', 'limit'].includes(found.stop);
+          return result({
+            ...readAs(data),
+            request_id: found.searchId,
+            message: [data.message, said(found, wanted)].filter(Boolean).join(' ') || undefined,
+            returned: companies.length,
+            ...counts(found),
+            cost: chargedBy(...found.answers),
+            companies,
+            ...notChecked(found),
+            ...(goesOn
+              ? { next_page_args: { search_id: found.searchId, matches: missing > 0 ? missing : wanted } }
               : {}),
           });
         });
       } catch (err: any) {
-        // The API's 404 here is not "nothing found": the search is not open for this account.
+        // The API's 404 here is not "nothing found": the search is not open for this account, or it is not its own.
         if (err?.status === 404) {
           return {
-            ...result({
-              error: 'The company search by description is not available on this account.',
-              status: 404,
-              next_step: 'Nothing was charged. search_companies finds companies by industry, size, location and type.',
-            }),
+            ...result(
+              args?.search_id
+                ? {
+                    error: 'There is no such search on this account.',
+                    status: 404,
+                    next_step: 'Nothing was charged. A new search takes query instead of search_id.',
+                  }
+                : {
+                    error: 'The company search by description is not available on this account.',
+                    status: 404,
+                    next_step:
+                      'Nothing was charged. search_companies finds companies by industry, size, location and type.',
+                  },
+            ),
             isError: true,
           } as any;
         }
