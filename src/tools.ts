@@ -570,11 +570,13 @@ function unsupportedFilters(detail: unknown): string[] {
 // API response above.
 const REALTIME_ONLY_NOTE = '. Realtime only: using it forces the pricier live mode.';
 
-function modeParam(what: string) {
+const LISTED_NAMES_ONLY = ' "realtime" takes only listed names of industries and locations.';
+
+function modeParam(what: string, more = '') {
   return z
     .enum(['auto', 'database', 'realtime'])
     .describe(
-      `Data mode. "database" = Generect's own index: sub-second, free counts, free thin rows (see detail) or cheaper full rows; it accepts a subset of the filters today and names any it rejects. "realtime" = a real-time lookup, 5 to 60 seconds, billed per row, accepts every realtime filter. "auto" (default) tries database first and escalates to realtime only if a filter you passed is rejected there (the escalation is reported, and is refused above the per-call spend ceiling). Pick "database" explicitly when ${what} and cost matters more than freshness.`,
+      `Data mode. "database" = Generect's own index: sub-second, free counts, free thin rows (see detail) or cheaper full rows; it accepts a subset of the filters today and names any it rejects. "realtime" = a real-time lookup, 5 to 60 seconds, billed per row, accepts every realtime filter. "auto" (default) tries database first and escalates to realtime only if a filter you passed is rejected there (the escalation is reported, and is refused above the per-call spend ceiling). Pick "database" explicitly when ${what} and cost matters more than freshness.${more}`,
     )
     .optional();
 }
@@ -1220,7 +1222,7 @@ const COMPANY_FILTERS = {
   industries: z
     .array(z.string())
     .describe(
-      'Company industries as LinkedIn names them (e.g. "Software Development"). A name written another way is read as the one it stands for and the answer says so; one that fits none is refused with the closest names, free.',
+      'Company industries as LinkedIn names them (e.g. "Software Development"). A name written another way may be read as the one it stands for, and the answer then says so; otherwise it is refused with the closest names, free.',
     )
     .optional(),
   exclude_industries: z.array(z.string()).describe('Industries to exclude.').optional(),
@@ -1239,7 +1241,7 @@ const COMPANY_FILTERS = {
   locations: z
     .array(z.string())
     .describe(
-      'HQ locations: a country, a state or region, or a city with its state and country ("Austin, Texas, United States"). A place written another way ("Praha", a small misspelling) is read as the one it stands for and the answer says so; a name of several places ("Birmingham") is refused with the closest names, free.',
+      'HQ locations: a country, a state or region, or a city with its state and country ("Austin, Texas, United States"). A place written another way ("Praha", a small misspelling) may be read as the one it stands for, and the answer then says so; otherwise, as for a name of several places ("Birmingham"), it is refused, free, with the closest names when there are any.',
     )
     .optional(),
   exclude_locations: z.array(z.string()).describe('HQ locations to exclude, written as in locations.').optional(),
@@ -1519,7 +1521,7 @@ export function registerTools(server: McpServer, fetcher: Fetcher, apiBase: stri
     {
       ...COMPANY_FILTERS,
       ...LEGACY_COMPANY_SHAPE,
-      mode: modeParam('you only need a size estimate'),
+      mode: modeParam('you only need a size estimate', LISTED_NAMES_ONLY),
       timeout_ms: PAGING.timeout_ms,
     },
     async (args, extra) => {
@@ -1794,7 +1796,7 @@ export function registerTools(server: McpServer, fetcher: Fetcher, apiBase: stri
     {
       ...COMPANY_FILTERS,
       ...LEGACY_COMPANY_SHAPE,
-      mode: modeParam('freshness is not critical'),
+      mode: modeParam('freshness is not critical', LISTED_NAMES_ONLY),
       detail: detailParam('company'),
       compact: compactParam('company'),
       ...PAGING,

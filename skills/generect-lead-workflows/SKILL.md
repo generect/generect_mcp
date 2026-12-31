@@ -60,9 +60,9 @@ Company filters that force the real-time lookup: `keywords`, `num_of_followers`,
 
 | Filter | Unknown value |
 |--------|---------------|
-| `locations` | another way to write a place ("Praha", "Los Angeles, United States", a small misspelling) is read as it, and `advice` or `note` says what was looked for; a name of several places ("Birmingham") is HTTP 400 with the three closest names |
+| `locations` | another way to write a place ("Praha", "Los Angeles, United States", a small misspelling) may be read as it, and `advice` or `note` then says what was looked for; otherwise, as for a name of several places ("Birmingham"), it is HTTP 400, with the closest names when there are any. `mode: "realtime"` takes listed names only |
 | `headcounts`, `company_types` | HTTP 400 naming the field |
-| `industries` | the same: "Medical Device" is read as `Medical Devices`, "Fintech" is HTTP 400 with the three closest names. With `mode: "realtime"` the server refuses it before it is sent (`blocked_by_vocabulary` with `did_you_mean`) |
+| `industries` | the same: "Medical Device" may be read as `Medical Devices`, and "Fintech" is refused with the closest names (HTTP 400, or `blocked_by_vocabulary`). With `mode: "realtime"` the server refuses it before it is sent (`blocked_by_vocabulary` with `did_you_mean`) |
 
 Tell the user when a name was read as another one. `industries: ["Fintech"]` is not
 a LinkedIn industry: pick from the names in the answer, and do not report "no such
