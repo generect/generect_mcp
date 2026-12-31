@@ -105,5 +105,5 @@ export const LEADS_OFF_FILTER_TEXTS: Record<string, string> = {
   linkedins_links: 'Only these companies, by LinkedIn page.',
   technologies: 'Technologies the company uses, from the specialities it lists.',
   allow_unlisted_values:
-    'Default false: an industry, headcount or company type this server does not know is reported back with its closest names, and nothing is sent. true sends the values as they are.',
+    'Default false: a headcount or company type this server does not know is reported back with its closest names, and nothing is sent. true sends the values as they are.',
 };
