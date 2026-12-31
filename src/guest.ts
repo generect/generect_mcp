@@ -175,7 +175,8 @@ export class GuestDesk {
   address(ip: string | undefined): string | null {
     if (!ip || !ipaddr.isValid(ip)) return null;
     const address = ipaddr.process(ip);
-    if (this.shared.some(([net, bits]) => net.kind() === address.kind() && address.match(net as any, bits))) return null;
+    if (this.shared.some(([net, bits]) => net.kind() === address.kind() && address.match(net as any, bits)))
+      return null;
     // An IPv6 network is one household, and it can take a new address for every call.
     return address.kind() === 'ipv6'
       ? (address as ipaddr.IPv6).parts.slice(0, 4).join(':')
