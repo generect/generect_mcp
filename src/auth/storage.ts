@@ -67,6 +67,13 @@ export interface Handoff {
   codeChallengeMethod: string;
   scope: string;
   state?: string;
+  /** What the consent page says the person returns to, when it is not the host of `redirectUri`. */
+  returnsTo?: string;
+  /**
+   * What an approval does instead of minting an OAuth code (src/guest-routes.ts): gets the
+   * validated API key, gives the address to send the person to.
+   */
+  approve?: (apiKey: string) => Promise<string>;
   expiresAt: number;
 }
 

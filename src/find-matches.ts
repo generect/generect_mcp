@@ -87,7 +87,13 @@ export async function findMatches(
     say = () => {},
     now = Date.now,
     pause = ms => new Promise(done => setTimeout(done, ms)),
-  }: { say?: (text: string) => void; now?: () => number; pause?: (ms: number) => Promise<void> } = {},
+    onlyOnePage = false,
+  }: {
+    say?: (text: string) => void;
+    now?: () => number;
+    pause?: (ms: number) => Promise<void>;
+    onlyOnePage?: boolean;
+  } = {},
 ): Promise<Found> {
   const until = now() + ANSWER_BY_MS;
   const left = () => until - now();
@@ -103,7 +109,7 @@ export async function findMatches(
     first: undefined,
   };
   // With pvp-97 off a check takes no `seconds`, so a second page could outlast the client: one page an answer.
-  let onePage = false;
+  let onePage = onlyOnePage;
   let dry = 0;
   let empty = 0;
 

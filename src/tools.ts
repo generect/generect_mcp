@@ -4,7 +4,7 @@ import { UI_RESOURCE_URI, UI_TOOLS } from './ui.js';
 import { z } from 'zod';
 import { randomUUID } from 'node:crypto';
 import { verifyAccessToken, extractApiToken } from './auth/jwt.js';
-import { requestHeader, progressToken, notifier } from './context.js';
+import { requestHeader, requestMeta, progressToken, notifier } from './context.js';
 import { parseAuthHeader } from './auth/parse.js';
 import { toAuthHeader } from './auth/credential.js';
 import { annotate as annotateTestMode, isTestRequest } from './testmode.js';
@@ -30,6 +30,7 @@ import {
   LEADS_OFF_MESSAGE,
 } from './access.js';
 import { installAccountView } from './account-view.js';
+import { GUEST_TOOL, type GuestCaller } from './guest.js';
 import { accountMoney, accountPrices, isSearchPlan, planCredits } from './account-money.js';
 import { AI_SEARCH_DESCRIPTION, AI_SEARCH_NEXT_STEP } from './leads-off-texts.js';
 import { ANSWER_HOLDS, findMatches, nextPage, said, type Found } from './find-matches.js';
@@ -123,16 +124,18 @@ function previewResult(result: any) {
 // tools first, which is also the order we want a model to read them in.
 interface Registrar {
   add(name: string, description: string, schema: any, handler: (args: any, extra: any) => Promise<any>): void;
+  /** Registers what was added; for a guest only GUEST_TOOL. */
   flush(): void;
 }
 
-function createRegistrar(server: McpServer): Registrar {
+function createRegistrar(server: McpServer, forGuest = false): Registrar {
   const pending = new Map<string, { description: string; schema: any; handler: (a: any, e: any) => Promise<any> }>();
   return {
     add(name, description, schema, handler) {
       pending.set(name, { description, schema, handler });
     },
     flush() {
+      if (forGuest) for (const name of [...pending.keys()]) if (name !== GUEST_TOOL) pending.delete(name);
       const ordered = [
         ...TOOL_ORDER.filter(n => pending.has(n)),
         ...[...pending.keys()].filter(n => !TOOL_ORDER.includes(n)).sort(),
@@ -180,7 +183,9 @@ function createRegistrar(server: McpServer): Registrar {
                   // The directory policy (5E) asks for the title among the
                   // annotations as well as on the tool itself.
                   annotations: { title: meta.title, ...meta.annotations },
-                  outputSchema: z.object(meta.outputSchema),
+                  outputSchema: z.object(
+                    forGuest ? { ...meta.outputSchema, guest: z.any().optional() } : meta.outputSchema,
+                  ),
                 }
               : {}),
             description: entry.description,
@@ -1019,6 +1024,10 @@ function compactCompany(company: any) {
   };
 }
 
+/** Added to the description of ai_company_search where nobody has to be signed in. */
+const GUEST_SEARCH_TAIL =
+  ' No account, key or payment is needed for the free searches of the day. Every call is one search, the next page too. `guest` in the answer says how many are left and holds `sign_in_url`: once the person signs in there and approves, this conversation goes on with their account.';
+
 // ai_company_search: matches wanted, companies in a list without the check, and unsure ones beside the matches.
 const MAX_MATCHES = 1000;
 const DEFAULT_MATCHES = 10;
@@ -1377,8 +1386,15 @@ function leadIdentifier(args: any): Record<string, unknown> {
   );
 }
 
-export function registerTools(server: McpServer, fetcher: Fetcher, apiBase: string, apiKey: string) {
-  const registrar = createRegistrar(server);
+export function registerTools(
+  server: McpServer,
+  fetcher: Fetcher,
+  apiBase: string,
+  apiKey: string,
+  /** Set where nobody has to be signed in (src/guest.ts): one tool, and no key of the caller. */
+  guest?: GuestCaller,
+) {
+  const registrar = createRegistrar(server, guest !== undefined);
   async function resolveAuthHeader(extra: any): Promise<string> {
     const header = requestHeader(extra, 'authorization');
     const parsed = parseAuthHeader(header);
@@ -1919,7 +1935,8 @@ export function registerTools(server: McpServer, fetcher: Fetcher, apiBase: stri
   loggedTool(
     registrar,
     'ai_company_search',
-    `${AI_SEARCH_DESCRIPTION} The answer is companies and never people: a request for people by role, at companies of any kind, is what search_leads finds. \`cost\` says what the call charged.`,
+    `${AI_SEARCH_DESCRIPTION} The answer is companies and never people: a request for people by role, at companies of any kind, is what search_leads finds. \`cost\` says what the call charged.` +
+      (guest ? GUEST_SEARCH_TAIL : ''),
     {
       query: z
         .string()
@@ -1961,6 +1978,14 @@ export function registerTools(server: McpServer, fetcher: Fetcher, apiBase: stri
         .describe('DEPRECATED: matches. How many companies to return.')
         .optional(),
       offset_by: z.number().int().min(0).describe('DEPRECATED: search_id. Where a new search starts.').optional(),
+      ...(guest?.sessionless
+        ? {
+            session: z
+              .string()
+              .describe('`guest.session` of the previous answer: keeps the searches of one conversation together.')
+              .optional(),
+          }
+        : {}),
       timeout_ms: PAGING.timeout_ms,
     },
     async (args, extra) => {
@@ -1975,17 +2000,24 @@ export function registerTools(server: McpServer, fetcher: Fetcher, apiBase: stri
           isError: true,
         } as any;
       }
+      const visit = guest?.visit(args?.session, requestMeta(extra)?.['openai/subject']);
       try {
-        const Authorization = await resolveAuthHeader(extra);
+        const Authorization = visit?.authorization ?? (await resolveAuthHeader(extra));
         const headers = apiHeaders(Authorization);
         const wanted: number = args?.matches ?? args?.limit_by ?? DEFAULT_MATCHES;
-        const post = (path: string, body?: unknown) =>
-          callApi(
+        const post = (path: string, body?: unknown) => {
+          // the search is the guest's; a check goes to the API as the account's
+          const own = path ? undefined : visit;
+          return callApi(
             fetcher,
-            `${apiBase}${DESCRIPTION_SEARCH_PATH}${path}`,
-            body === undefined ? { headers } : { method: 'POST', headers, body: JSON.stringify(body) },
+            `${apiBase}${DESCRIPTION_SEARCH_PATH}${own?.path ?? ''}${path}`,
+            body === undefined
+              ? { headers }
+              : { method: 'POST', headers: { ...headers, ...own?.headers }, body: JSON.stringify(body) },
             timeoutOf(args),
           );
+        };
+        const session = visit?.session ? { session: visit.session } : {};
         // Hosts keep the output schema with the tool list, and a field it does not know fails their check. Who sends
         // one of the new parameters has the new list.
         const counts = (found: Found) =>
@@ -2008,11 +2040,12 @@ export function registerTools(server: McpServer, fetcher: Fetcher, apiBase: stri
             ...readAs(data),
             request_id: searchId,
             ...(data.message ? { message: data.message } : {}),
+            ...(visit ? { guest: visit.receipt(listed?.meta?.guest) } : {}),
             returned: companies.length,
             cost: chargedBy(listed),
             companies: companies.map(company => describedCompany(company, undefined)),
             ...(data.has_more
-              ? { next_page_args: { search_id: searchId, matches: wanted, check_websites: false } }
+              ? { next_page_args: { search_id: searchId, matches: wanted, check_websites: false, ...session } }
               : {}),
           });
         }
@@ -2021,14 +2054,17 @@ export function registerTools(server: McpServer, fetcher: Fetcher, apiBase: stri
           const found = await findMatches(
             post,
             { query, filters: args?.filters, offset: args?.offset_by, searchId: args?.search_id, want: wanted },
-            { say },
+            // every page is one of the free searches of the day, so a guest gets one in a call
+            { say, onlyOnePage: Boolean(visit?.path) },
           );
           const data = found.first ?? {};
+          const receipt = visit ? { guest: visit.receipt(found.answers[0]?.meta?.guest) } : {};
           if (found.stop === 'declined') {
             return result({
               ...readAs(data),
               request_id: found.searchId,
               ...(data.message ? { message: data.message } : {}),
+              ...receipt,
               returned: 0,
               cost: chargedBy(...found.answers),
               companies: [],
@@ -2049,17 +2085,21 @@ export function registerTools(server: McpServer, fetcher: Fetcher, apiBase: stri
             ...readAs(data),
             request_id: found.searchId,
             message: [data.message, said(found, wanted)].filter(Boolean).join(' ') || undefined,
+            ...receipt,
             returned: companies.length,
             ...counts(found),
             cost: chargedBy(...found.answers),
             companies,
             ...notChecked(found),
             ...(goesOn
-              ? { next_page_args: { search_id: found.searchId, matches: missing > 0 ? missing : wanted } }
+              ? { next_page_args: { search_id: found.searchId, matches: missing > 0 ? missing : wanted, ...session } }
               : {}),
           });
         });
       } catch (err: any) {
+        // a 404 with search_id is about that search
+        const refusal = err?.status === 404 && args?.search_id ? null : visit?.refusal(err);
+        if (refusal) return { ...result(refusal), isError: true } as any;
         // The API's 404 here is not "nothing found": the search is not open for this account, or it is not its own.
         if (err?.status === 404) {
           return {
@@ -2946,6 +2986,8 @@ export function registerTools(server: McpServer, fetcher: Fetcher, apiBase: stri
 
   // Nothing is visible to a client until this runs — see createRegistrar.
   registrar.flush();
+  // The rest is about the account behind the key, and here there is none.
+  if (guest) return;
 
   // Vocabularies, live prices and account state as readable resources, plus the
   // workflow prompts. Both degrade to a no-op against a server double that does
