@@ -10,7 +10,7 @@ import { createMcpServer } from '../src/mcp-server.ts';
 import { ctxWith } from './helpers-ctx.ts';
 import { resetPriceBookCache, listPrice, type Operation } from '../src/pricing.ts';
 import { TOOL_META, TOOL_ORDER } from '../src/tool-meta.ts';
-import { DESCRIPTION_SEARCH_PATH } from '../src/access.ts';
+import { DESCRIPTION_SEARCH_ACCESS_PATH } from '../src/access.ts';
 
 // A client checks every successful result against the JSON Schema that tools/list publishes, and
 // that schema has additionalProperties: false on every object, nested ones included. A key the
@@ -22,9 +22,11 @@ let publishedOutputSchemas: Promise<Map<string, any>> | undefined;
 async function clientRejects(name: string, structuredContent: unknown): Promise<string | null> {
   publishedOutputSchemas ??= (async () => {
     // An account that has everything: the people data (users/me fails, so the list stays whole)
-    // and the company search by description (a GET is answered 405).
+    // and the company search by description.
     const api = (async (url: string) =>
-      new Response('{}', { status: String(url).endsWith(DESCRIPTION_SEARCH_PATH) ? 405 : 500 })) as unknown as typeof fetch;
+      String(url).endsWith(DESCRIPTION_SEARCH_ACCESS_PATH)
+        ? new Response('{"data": {"available": true}}')
+        : new Response('{}', { status: 500 })) as unknown as typeof fetch;
     const server = createMcpServer(api, 'https://api.example.test', 'k');
     const [a, b] = InMemoryTransport.createLinkedPair();
     await server.connect(a);

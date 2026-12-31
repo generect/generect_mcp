@@ -73,6 +73,8 @@ interface Entry {
 const PEPPER = randomBytes(32);
 const cache = new Map<string, Entry>();
 const pending = new Map<string, Promise<boolean | null>>();
+/** The APIs without DESCRIPTION_SEARCH_ACCESS_PATH when last asked, and until when they are not asked for it again. */
+const withoutAccessPath = new Map<string, number>();
 
 function cacheKey(question: string, apiBase: string, authorization: string): string {
   return createHmac('sha256', PEPPER).update(`${question}\n${apiBase}\n${authorization}`).digest('hex');
@@ -82,6 +84,7 @@ function cacheKey(question: string, apiBase: string, authorization: string): str
 export function resetAccountAccessCache(): void {
   cache.clear();
   pending.clear();
+  withoutAccessPath.clear();
 }
 
 function logAccess(data: Record<string, unknown>) {
@@ -105,15 +108,21 @@ export function leadsOffFromMe(body: unknown): boolean | null {
   return null;
 }
 
+/** What a question found out: the account's yes, no or unknown, and the HTTP status it came from. */
+interface Found {
+  status: number;
+  answer: boolean | null;
+}
+
 /**
- * One free GET per credential per `ttlMs` that answers a yes/no question about its
+ * One free lookup per credential per `ttlMs` that answers a yes/no question about its
  * account with true, false, or null (unknown). Concurrent lists for the same
  * credential share one lookup.
  */
 function createQuestion(
   field: string,
-  path: string,
-  read: (res: Response) => Promise<boolean | null>,
+  /** Asks with a GET, or with a second one, all within `timeoutMs`. */
+  find: (get: (path: string) => Promise<Response>) => Promise<Found>,
   fetcher: Fetcher,
   apiBase: string,
   options: AccessOptions,
@@ -128,8 +137,8 @@ function createQuestion(
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     const started = Date.now();
-    try {
-      const res = await fetcher(`${apiBase}${path}`, {
+    const get = (path: string) =>
+      fetcher(`${apiBase}${path}`, {
         method: 'GET',
         headers: {
           Authorization: authorization,
@@ -138,8 +147,9 @@ function createQuestion(
         },
         signal: controller.signal,
       });
-      const answer = await read(res);
-      logAccess({ status: res.status, [field]: answer, ms: Date.now() - started });
+    try {
+      const { status, answer } = await find(get);
+      logAccess({ status, [field]: answer, ms: Date.now() - started });
       return answer;
     } catch (err) {
       logAccess({ status: null, [field]: null, ms: Date.now() - started, error: String(err) });
@@ -180,8 +190,10 @@ function createQuestion(
 export function createAccountAccess(fetcher: Fetcher, apiBase: string, options: AccessOptions = {}) {
   const { ask, peek } = createQuestion(
     'leads_off',
-    '/api/auth/users/me/',
-    async res => (res.ok ? leadsOffFromMe(await res.json()) : null),
+    async get => {
+      const res = await get('/api/auth/users/me/');
+      return { status: res.status, answer: res.ok ? leadsOffFromMe(await res.json()) : null };
+    },
     fetcher,
     apiBase,
     options,
@@ -194,11 +206,13 @@ export type AccountAccess = ReturnType<typeof createAccountAccess>;
 // ---------------------------------------------------------------------------
 // Tools for chosen accounts (PVP-20)
 // ---------------------------------------------------------------------------
-// The API opens the company search by description account by account and answers 404
-// to everybody else. The tool is listed only to an account that has it, and unlike
-// the people tools an unknown answer hides it.
+// The API opens the company search by description account by account. The tool is
+// listed only to an account that has it, and unlike the people tools an unknown
+// answer hides it.
 
 export const DESCRIPTION_SEARCH_PATH = '/api/v1/search/ai/companies/';
+/** 200 `{"data": {"available": true | false}}` (PVP-87). */
+export const DESCRIPTION_SEARCH_ACCESS_PATH = `${DESCRIPTION_SEARCH_PATH}access/`;
 
 /**
  * Listed only to an account the API opened them for.
@@ -210,15 +224,34 @@ export const DESCRIPTION_SEARCH_PATH = '/api/v1/search/ai/companies/';
  */
 export const CHOSEN_ACCOUNT_TOOLS: ReadonlySet<string> = new Set(['ai_company_search']);
 
+const ASK_FOR_THE_PATH_AGAIN_MS = 60 * 60 * 1000;
+
 /**
- * "Is the company search by description open for this credential?" The search itself is
- * a POST, so a GET searches and costs nothing: 405 to an account that has it, 404 to the rest.
+ * "Is the company search by description open for this credential?"
+ *
+ * Until 0.19.1 the question was a GET of the search itself, a POST: 405 to an account that has it, 404 to the rest.
+ * It worked, and left an error in the request log of every client that connected (PVP-87): 250 a day, most of the
+ * errors of this server. The access path answers 200 to both.
+ *
+ * An API without that path, or with its flag `pvp-87` off, answers it 404 to everybody. It is then asked the old way,
+ * and for the path once an hour: with every account, that would be two errors where there was one.
  */
 export function createDescriptionSearchAccess(fetcher: Fetcher, apiBase: string, options: AccessOptions = {}) {
+  const now = options.now ?? Date.now;
   const { ask } = createQuestion(
     'description_search',
-    DESCRIPTION_SEARCH_PATH,
-    async res => (res.status === 405 ? true : res.status === 404 ? false : null),
+    async get => {
+      if ((withoutAccessPath.get(apiBase) ?? 0) <= now()) {
+        const res = await get(DESCRIPTION_SEARCH_ACCESS_PATH);
+        if (res.status !== 404) {
+          const available = res.ok ? ((await res.json()) as any)?.data?.available : null;
+          return { status: res.status, answer: typeof available === 'boolean' ? available : null };
+        }
+        withoutAccessPath.set(apiBase, now() + ASK_FOR_THE_PATH_AGAIN_MS);
+      }
+      const { status } = await get(DESCRIPTION_SEARCH_PATH);
+      return { status, answer: status === 405 ? true : status === 404 ? false : null };
+    },
     fetcher,
     apiBase,
     options,

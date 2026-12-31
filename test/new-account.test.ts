@@ -4,7 +4,7 @@ import { Client } from '@modelcontextprotocol/client';
 import { InMemoryTransport } from '@modelcontextprotocol/server';
 import { createMcpServer } from '../src/mcp-server.ts';
 import { resetPriceBookCache } from '../src/pricing.ts';
-import { DESCRIPTION_SEARCH_PATH, resetAccountAccessCache } from '../src/access.ts';
+import { DESCRIPTION_SEARCH_ACCESS_PATH, DESCRIPTION_SEARCH_PATH, resetAccountAccessCache } from '../src/access.ts';
 import { accountMoney } from '../src/account-money.ts';
 
 // PVP-137: what a model reads about Generect on an account of the new app, and what it can
@@ -45,7 +45,7 @@ async function connect({ leadsOff = true, plan = null, answer }: Setup = {}) {
     const own = answer?.(String(url), body);
     if (own) return reply(own.status ?? 200, own.body);
     if (/\/users\/me\/$/.test(url)) return reply(200, { id: 1, email: 'new@account.test', leads_off: leadsOff });
-    if (String(url).endsWith(DESCRIPTION_SEARCH_PATH)) return reply(leadsOff ? 405 : 404, {});
+    if (String(url).endsWith(DESCRIPTION_SEARCH_ACCESS_PATH)) return reply(200, { data: { available: leadsOff } });
     if (/tiers\/my-tier/.test(url))
       return reply(200, {
         current_tier: { name: 'Tier 0', service_prices: {} },
